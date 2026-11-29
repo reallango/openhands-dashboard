@@ -77,10 +77,10 @@ instead of writing HTTP calls. It takes the same `API_TOKEN` as the HTTP API, as
 
 | Tool | What it does |
 | --- | --- |
-| `list_tasks` | One line per active or recent task (`all: true` for every conversation). Same as `/api/summary`. |
+| `list_tasks` | One line per active or recent task (`all: true` for every conversation), then the account line. Same as `/api/summary`. |
 | `wait_for_tasks` | Blocks until one of `ids` finishes, errors, gets stuck or stalled, waits for input, or opens a PR, or until `timeout_sec` (default 600). Same as `/api/wait`, including `since`. |
 | `get_steps` | The steps of one conversation (`id`, optional `since`, `limit` default 50, `full`). |
-| `start_task` | Starts a conversation (`brief`, optional `repo`, `branch`, `title`). Spends credits. |
+| `start_task` | Starts a conversation (`brief`, optional `repo`, `branch`, `title`). Uses one of the daily sandboxes; refused when they are used up. The reply says how many were left before this one. |
 | `send_message` | Sends a follow-up user message to an existing conversation (`id`, `message`), resuming a paused sandbox first. Returns the cursor to pass to `wait_for_tasks`. |
 
 Add it to Claude Code for your user (all projects):
@@ -124,8 +124,11 @@ One line per active task, plus finished or failed tasks from the last 24 hours (
 ```
 50cbebe492564ea7899d24a87d57ff53 running 8s reallango/Bosun@dev "Widgets: looks, sparklines" | $ npx vitest run
 5ecf4ec8518241aba523f615a049e23b finished 19m reallango/Bosun@dev PR#47 "Docker: one copy of the rebuild logic"
+account: free plan, sandboxes 2/20 used today (18 left, resets in 20h48m), credits $0.00 (checked 2m ago)
 cursor=12
 ```
+
+The `account` line is described under [`GET /api/account`](#get-apiaccount).
 
 Statuses: `setting up`, `running`, `waiting` (the agent waits for input or confirmation), `stalled` (running but no
 activity for 20 minutes, `STALLED_MINUTES`), `stuck`, `error`, `finished`, `paused` (sandbox paused, nothing running).
@@ -150,9 +153,29 @@ hangs on a task that is already done. To keep waiting for the other tasks, pass 
 The conversation's steps, one per line with the first 300 characters of the output (`full=1` for everything). Without
 `since` it returns the latest `limit` steps; with `since` only newer ones. Use it when something looks wrong.
 
+### `GET /api/account`
+
+The OpenHands account, checked every 5 minutes (`ACCOUNT_POLL_SEC`). It is not checked right after a start, because
+OpenHands counts a new sandbox only after a while; the web UI shows the same in its header.
+
+```json
+{ "plan": "free", "quota": { "daily_limit": 20, "used_today": 2, "remaining": 18, "reset_at": "2026-11-30T00:00:00+00:00" },
+  "credits": 0, "subscription": null, "checkedAt": "...", "error": null }
+```
+
+- `quota` comes from `GET /api/quota/status`, the route behind the "Quota" page in OpenHands Cloud settings (daily
+  sandbox limit, today's usage, reset time). It is not in the public API docs, so it may change; if it fails, the
+  dashboard leaves the quota out and says why in `error`. Past `reset_at` the count is taken as reset until the next check.
+- `credits` is the prepaid balance in USD from `GET /api/billing/credits`.
+- `plan` is worked out, since OpenHands has no plan name in its API: `subscription` when
+  `GET /api/billing/subscription-access` returns a live subscription, `credits` when the prepaid balance is above 0,
+  `free` otherwise, and `null` when that cannot be told (e.g. on a self-hosted OpenHands without these routes).
+
+`/api/start` and `start_task` refuse with 429 once the quota shows no sandboxes left before `reset_at`.
+
 ### `POST /api/start`
 
-Starts a conversation (this spends OpenHands credits). JSON body:
+Starts a conversation (this uses one of the daily sandboxes, and credits on a paid plan). JSON body:
 `{ "repo": "owner/name", "branch": "dev", "title": "...", "brief": "..." }`. `repo` and `branch` default to
 `DEFAULT_REPO` and `DEFAULT_BRANCH`. Returns `{ "start_task_id": "...", "status": "WORKING", "conversation_id": null }`;
 pass the `start_task_id` to `/api/wait` right away.

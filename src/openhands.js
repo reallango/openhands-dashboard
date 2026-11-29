@@ -3,11 +3,13 @@
 import { config } from './config.js';
 
 const headers = () => ({ Authorization: `Bearer ${config.openhandsKey}`, Accept: 'application/json' });
+// The account routes (quota, billing) sit beside /api/v1, not under it.
+const appBase = () => config.openhandsBase.replace(/\/api\/v1$/, '');
 
-async function call(method, p, body, { timeoutMs = 30_000 } = {}) {
+async function call(method, p, body, { timeoutMs = 30_000, root = false } = {}) {
   let res;
   try {
-    res = await fetch(config.openhandsBase + p, {
+    res = await fetch((root ? appBase() : config.openhandsBase) + p, {
       method,
       headers: body ? { ...headers(), 'Content-Type': 'application/json' } : headers(),
       body: body ? JSON.stringify(body) : undefined,
@@ -90,6 +92,18 @@ async function sendDirect(conv, text) {
     throw err;
   }
 }
+
+// Account routes. None of them is in the public API docs: /api/quota/status is what the OpenHands Cloud "Quota" settings
+// page calls (found in its frontend bundle, 2026-11), and /api/billing/* are in OpenHands/legacy
+// enterprise/server/routes/billing.py. A self-hosted OpenHands may have none of them, so callers treat failures as "unknown".
+export const account = {
+  // { daily_limit, used_today, remaining, reset_at, ... }
+  quota: () => call('GET', '/api/quota/status', undefined, { root: true }),
+  // { credits: "0.00" }: the remaining prepaid balance in USD.
+  credits: () => call('GET', '/api/billing/credits', undefined, { root: true }),
+  // null without a subscription, else { start_at, end_at, cancelled_at, ... }
+  subscription: () => call('GET', '/api/billing/subscription-access', undefined, { root: true }),
+};
 
 export const oh = {
   search: (pageId, limit = 50) => call('GET', `/app-conversations/search?limit=${limit}${pageId ? `&page_id=${encodeURIComponent(pageId)}` : ''}`),

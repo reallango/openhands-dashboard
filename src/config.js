@@ -28,6 +28,7 @@ export const config = {
   activeIntervalSec: num('ACTIVE_POLL_SEC', 20),
   listIntervalSec: num('LIST_POLL_SEC', 60),
   idleListIntervalSec: num('IDLE_LIST_POLL_SEC', 300),
+  accountIntervalSec: num('ACCOUNT_POLL_SEC', 300),
   stalledMinutes: num('STALLED_MINUTES', 20),
   recentHours: num('RECENT_HOURS', 24),
   defaultRepo: process.env.DEFAULT_REPO || '',
