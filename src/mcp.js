@@ -10,6 +10,7 @@ const INSTRUCTIONS = `Tools for following OpenHands Cloud agent conversations th
 - get_steps: the steps of one conversation, when something looks wrong.
 - start_task: starts a new OpenHands conversation. It uses one of the daily sandboxes (and credits on a paid plan) and is refused when the daily sandbox limit is used up. Pass its start_task_id to wait_for_tasks.
 - send_message: sends a follow-up user message to an existing conversation (resumes it if paused), e.g. to ask it to commit, push and open the PR; then wait_for_tasks with the returned since.
+- get_account: the OpenHands account in detail: plan, daily sandbox limit/used/left and exact reset time, credits, subscription, when it was checked. Use it before starting several tasks.
 IDs can be conversation ids, start-task ids, or their first 8+ characters.`;
 
 const SILENT_MAX_SEC = 280;
@@ -17,6 +18,17 @@ const SILENT_MAX_SEC = 280;
 const READ_ONLY ={ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
 export const TOOLS = [
+  {
+    name: 'get_account',
+    title: 'Get the OpenHands account',
+    description: 'Plan (worked out from subscription and credits), daily sandbox limit, used today, left and exact reset time, prepaid credits, subscription dates, and when this was last checked (every 5 minutes). refresh: check OpenHands now (at most every 30 s). A sandbox started in the last minutes may not be counted yet.',
+    inputSchema: {
+      type: 'object',
+      properties: { refresh: { type: 'boolean', description: 'Ask OpenHands now instead of using the last check.' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+  },
   {
     name: 'list_tasks',
     title: 'List OpenHands tasks',
@@ -98,12 +110,14 @@ const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error
 const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
 const textResult = (text, isError = false) => ({ content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) });
 
-// ops: { summary({all}), wait({ids, timeoutSec, since}, signal), steps(id, {since, limit, full}), start(body), send(id, message) } -> { text }
+// ops: { summary({all}), wait({ids, timeoutSec, since}, signal), steps(id, {since, limit, full}), start(body), send(id, message), account({refresh}) } -> { text }
 export function createMcp(ops) {
   const inflight = new Map(); // request id -> AbortController, for notifications/cancelled
 
   async function callTool(name, args, signal, ctx) {
     switch (name) {
+      case 'get_account':
+        return (await ops.account({ refresh: !!args.refresh })).text;
       case 'list_tasks':
         return ops.summary({ all: !!args.all }).text;
       case 'wait_for_tasks': {

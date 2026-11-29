@@ -81,6 +81,7 @@ instead of writing HTTP calls. It takes the same `API_TOKEN` as the HTTP API, as
 | `wait_for_tasks` | Blocks until one of `ids` finishes, errors, gets stuck or stalled, waits for input, or opens a PR, or until `timeout_sec` (default 600). Same as `/api/wait`, including `since`. |
 | `get_steps` | The steps of one conversation (`id`, optional `since`, `limit` default 50, `full`). |
 | `start_task` | Starts a conversation (`brief`, optional `repo`, `branch`, `title`). Uses one of the daily sandboxes; refused when they are used up. The reply says how many were left before this one. |
+| `get_account` | The OpenHands account in detail: plan, daily sandboxes used/left with the exact reset time, credits, subscription, when it was checked, and any errors. `refresh: true` asks OpenHands now (at most every 30 s). Same as `/api/account?format=text`. |
 | `send_message` | Sends a follow-up user message to an existing conversation (`id`, `message`), resuming a paused sandbox first. Returns the cursor to pass to `wait_for_tasks`. |
 
 Add it to Claude Code for your user (all projects):
@@ -153,9 +154,10 @@ hangs on a task that is already done. To keep waiting for the other tasks, pass 
 The conversation's steps, one per line with the first 300 characters of the output (`full=1` for everything). Without
 `since` it returns the latest `limit` steps; with `since` only newer ones. Use it when something looks wrong.
 
-### `GET /api/account`
+### `GET /api/account[?refresh=1][&format=text]`
 
-The OpenHands account, checked every 5 minutes (`ACCOUNT_POLL_SEC`). It is not checked right after a start, because
+The OpenHands account, checked every 5 minutes (`ACCOUNT_POLL_SEC`); `refresh=1` asks OpenHands now (at most every
+30 s), and `format=text` gives the same text as the `get_account` MCP tool. It is not checked right after a start, because
 OpenHands counts a new sandbox only after a while; the web UI shows the same in its header.
 
 ```json

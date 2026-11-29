@@ -7,7 +7,7 @@ import { config, checkConfig } from './config.js';
 import { q } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
-import { accountLine, accountView, quotaNow } from './account.js';
+import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
 import { ACTIVE, ALERT, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
   COOKIE, createSession, destroySession, getSession, loginBlockedFor, noteLoginFailure, noteLoginSuccess,
@@ -328,6 +328,12 @@ async function sendMessage(rawId, text) {
   return { conversation_id: r.conversation_id, resumed: !!r.resumed, cursor: q.maxChange.get().seq };
 }
 
+// refresh asks OpenHands now, at most once every 30 s so a loop of calls cannot hammer it.
+async function accountTool({ refresh = false } = {}) {
+  if (refresh && !(Date.now() - (Date.parse(acct.checkedAt) || 0) < 30_000)) await syncAccount();
+  return { ...accountView(), text: accountDetails() };
+}
+
 // ---------- HTTP API handlers ----------
 const wantsJson = url => url.searchParams.get('format') === 'json';
 const sendErr = (res, e) => { if (e instanceof UserError) return fail(res, e.status, e.message); throw e; };
@@ -403,6 +409,7 @@ const mcp = createMcp({
   steps: eventsData,
   start: startTask,
   send: sendMessage,
+  account: accountTool,
 });
 
 // The MCP endpoint takes only the API token (no browser session, so no CSRF exposure) and refuses cross-origin
@@ -472,7 +479,11 @@ async function handle(req, res) {
   if (method === 'GET' && p === '/api/summary') return summary(req, res, url);
   if (method === 'GET' && p === '/api/wait') return wait(req, res, url);
   if (method === 'GET' && p === '/api/health') return send(res, 200, health);
-  if (method === 'GET' && p === '/api/account') return send(res, 200, accountView());
+  if (method === 'GET' && p === '/api/account') {
+    const { text: body, ...json } = await accountTool({ refresh: url.searchParams.get('refresh') === '1' });
+    // JSON by default (the web UI's shape); format=text gives the get_account text.
+    return url.searchParams.get('format') === 'text' ? text(res, 200, body) : send(res, 200, json);
+  }
   if (method === 'GET' && p === '/api/conversations') {
     const since = Number(url.searchParams.get('since')) || 0;
     const cursor = q.maxChange.get().seq;

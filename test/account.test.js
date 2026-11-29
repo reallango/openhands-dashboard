@@ -59,3 +59,18 @@ test('past reset_at the quota counts as reset until the next check', () => {
   acct.quota = { daily_limit: 20, used_today: 20, remaining: 0, reset_at: '2026-11-30T00:00:00+00:00' };
   assert.equal(quotaNow(NOW).remaining, 0);
 });
+
+test('accountDetails gives one fact per line', async () => {
+  const { accountDetails } = await import('../src/account.js');
+  Object.assign(acct, { plan: 'free', credits: 0, subscription: null, error: null, checkedAt: new Date(NOW - 180_000).toISOString(),
+    quota: { daily_limit: 20, used_today: 2, remaining: 18, reset_at: '2026-11-30T00:00:00+00:00' } });
+  assert.equal(accountDetails(NOW), [
+    'plan: free plan (worked out from no subscription and no prepaid credits; OpenHands has no plan name in its API)',
+    'sandboxes: 2/20 used today, 18 left, resets 2026-11-30T00:00:00+00:00 (in 20h48m)',
+    'credits: $0.00',
+    'subscription: none',
+    `checked: ${acct.checkedAt} (3m ago); sandboxes started since then may not be counted yet`,
+  ].join('\n'));
+  acct.error = 'OpenHands GET /api/billing/credits -> HTTP 404: nope';
+  assert.match(accountDetails(NOW), /\nerrors: OpenHands GET \/api\/billing\/credits -> HTTP 404/);
+});

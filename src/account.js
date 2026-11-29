@@ -63,6 +63,25 @@ export function accountLine(now = Date.now()) {
   return `account: ${parts.join(', ')}${acct.checkedAt ? ` (checked ${Math.round((now - ms(acct.checkedAt)) / 60_000)}m ago)` : ''}`;
 }
 
+// The get_account reply: one fact per line.
+export function accountDetails(now = Date.now()) {
+  if (!acct.checkedAt) return 'account: not checked yet (the first check runs when the dashboard starts)';
+  const qt = quotaNow(now);
+  const why = acct.plan === 'subscription' ? 'a live subscription' : acct.plan === 'credits' ? 'prepaid credits above $0'
+    : acct.plan === 'free' ? 'no subscription and no prepaid credits' : 'not enough data';
+  const lines = [
+    `plan: ${acct.plan ? PLAN_TEXT[acct.plan] : 'unknown'} (worked out from ${why}; OpenHands has no plan name in its API)`,
+    qt ? `sandboxes: ${qt.used_today}/${qt.daily_limit} used today, ${qt.remaining} left${qt.reset_at ? `, resets ${qt.reset_at} (in ${inText(qt.reset_at, now)})` : ''}${qt.stale ? ' (reset passed since the last check)' : ''}`
+      : 'sandboxes: unknown',
+    `credits: ${acct.credits != null ? `$${acct.credits.toFixed(2)}` : 'unknown'}`,
+    `subscription: ${acct.subscription === undefined ? 'unknown' : acct.subscription
+      ? `${acct.subscription.start_at?.slice(0, 10) ?? '?'} to ${acct.subscription.end_at?.slice(0, 10) ?? '?'}${acct.subscription.cancelled_at ? ' (cancelled)' : ''}` : 'none'}`,
+    `checked: ${acct.checkedAt} (${Math.round((now - ms(acct.checkedAt)) / 60_000)}m ago); sandboxes started since then may not be counted yet`,
+  ];
+  if (acct.error) lines.push(`errors: ${acct.error}`);
+  return lines.join('\n');
+}
+
 export function accountView(now = Date.now()) {
   return { plan: acct.plan, quota: quotaNow(now), credits: acct.credits, subscription: acct.subscription ?? null, checkedAt: acct.checkedAt, error: acct.error };
 }
