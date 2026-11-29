@@ -7,6 +7,7 @@ import { config, checkConfig } from './config.js';
 import { q } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
+import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
 import { ACTIVE, ALERT, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
   COOKIE, createSession, destroySession, getSession, loginBlockedFor, noteLoginFailure, noteLoginSuccess,
@@ -224,7 +225,8 @@ function summaryText({ all = false } = {}) {
   const cursor = q.maxChange.get().seq;
   const lines = items.map(line);
   const stale = health.lastErrorAt && (!health.lastOk || health.lastErrorAt > health.lastOk) ? `\nWARNING poller: ${health.lastError}` : '';
-  return { cursor, items, text: `${lines.length ? lines.join('\n') : 'no active or recent tasks'}\ncursor=${cursor}${stale}` };
+  const acctLine = accountLine();
+  return { cursor, items, text: `${lines.length ? lines.join('\n') : 'no active or recent tasks'}${acctLine ? `\n${acctLine}` : ''}\ncursor=${cursor}${stale}` };
 }
 
 // Resolves when one of the tasks reaches an alert state (or on timeout / abort).
@@ -299,11 +301,17 @@ async function startTask(body = {}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new UserError('repo must look like owner/name');
   if (!/^[\w./-]{1,200}$/.test(branch)) throw new UserError('branch is not valid');
   if (!brief || brief.length > 200_000) throw new UserError('brief is required (max 200000 characters)');
+  // The count only grows until reset_at, so a 0 seen earlier today still holds (quotaNow undoes it once the reset passed).
+  const quota = quotaNow();
+  if (quota && quota.remaining <= 0) {
+    throw new UserError(`The daily sandbox limit is used up (${quota.used_today}/${quota.daily_limit}); it resets at ${quota.reset_at || 'the next reset'}`, 429);
+  }
   let task;
   try { task = await oh.start({ repo, branch, brief, title }); } catch (e) { throw new UserError(e.message, 502); }
   if (!task?.id) throw new UserError('OpenHands did not return a start task', 502);
   trackStartTask(task, { repo, branch, title });
-  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch };
+  // As of the last account check, so this new sandbox is not counted yet.
+  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch, sandboxes_left: quota ? quota.remaining : null };
 }
 
 async function sendMessage(rawId, text) {
@@ -318,6 +326,12 @@ async function sendMessage(rawId, text) {
   // Recorded before the cursor is read, so wait_for_tasks(since=cursor) reports the agent finishing again.
   noteMessageSent(id);
   return { conversation_id: r.conversation_id, resumed: !!r.resumed, cursor: q.maxChange.get().seq };
+}
+
+// refresh asks OpenHands now, at most once every 30 s so a loop of calls cannot hammer it.
+async function accountTool({ refresh = false } = {}) {
+  if (refresh && !(Date.now() - (Date.parse(acct.checkedAt) || 0) < 30_000)) await syncAccount();
+  return { ...accountView(), text: accountDetails() };
 }
 
 // ---------- HTTP API handlers ----------
@@ -395,6 +409,7 @@ const mcp = createMcp({
   steps: eventsData,
   start: startTask,
   send: sendMessage,
+  account: accountTool,
 });
 
 // The MCP endpoint takes only the API token (no browser session, so no CSRF exposure) and refuses cross-origin
@@ -464,11 +479,16 @@ async function handle(req, res) {
   if (method === 'GET' && p === '/api/summary') return summary(req, res, url);
   if (method === 'GET' && p === '/api/wait') return wait(req, res, url);
   if (method === 'GET' && p === '/api/health') return send(res, 200, health);
+  if (method === 'GET' && p === '/api/account') {
+    const { text: body, ...json } = await accountTool({ refresh: url.searchParams.get('refresh') === '1' });
+    // JSON by default (the web UI's shape); format=text gives the get_account text.
+    return url.searchParams.get('format') === 'text' ? text(res, 200, body) : send(res, 200, json);
+  }
   if (method === 'GET' && p === '/api/conversations') {
     const since = Number(url.searchParams.get('since')) || 0;
     const cursor = q.maxChange.get().seq;
     const alerts = since ? q.changesSince.all(since).filter(isAlertChange).map(ch => ({ seq: ch.seq, id: ch.task_id, text: describeChange(ch), what: ch.what, status: ch.new })) : [];
-    return send(res, 200, { cursor, items: allTasks(), alerts, health });
+    return send(res, 200, { cursor, items: allTasks(), alerts, health, account: accountView() });
   }
   // A conversation id, a start-task id, or a prefix of 8+ characters of either.
   const convIdOf = raw => { const r = resolveId(raw); return r?.convId || raw; };

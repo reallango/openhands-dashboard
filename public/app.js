@@ -235,6 +235,26 @@ function setupNotifications() {
 }
 
 // ---------- polling ----------
+// Header: plan, daily sandboxes and credits, e.g. "Free plan · Sandboxes 2/20 today, resets in 20h 48m · $0.00".
+const PLAN = { free: 'Free plan', credits: 'Prepaid credits', subscription: 'Subscription' };
+function renderAccount(a) {
+  const box = $('#account');
+  const parts = [];
+  if (a?.plan) parts.push(PLAN[a.plan] || a.plan);
+  const qt = a?.quota;
+  if (qt) {
+    const s = Math.max(0, Math.round((parseTs(qt.reset_at) - Date.now()) / 1000));
+    const reset = qt.reset_at && Number.isFinite(s) ? `, resets in ${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m` : '';
+    parts.push(`Sandboxes ${qt.used_today}/${qt.daily_limit} today${reset}`);
+  }
+  if (a?.credits != null) parts.push(`$${a.credits.toFixed(2)} credits`);
+  box.textContent = parts.join(' · ');
+  box.hidden = !parts.length;
+  box.title = a?.checkedAt ? `Checked ${ago(a.checkedAt)}${a.error ? ` (some parts failed: ${a.error})` : ''}` : '';
+  box.classList.toggle('low', !!qt && qt.remaining <= Math.max(1, Math.ceil(qt.daily_limit * 0.1)));
+  box.classList.toggle('out', !!qt && qt.remaining <= 0);
+}
+
 let listBusy = false;
 async function refresh() {
   if (listBusy) return;
@@ -249,6 +269,7 @@ async function refresh() {
     const errNewer = h.lastErrorAt && (!h.lastOk || h.lastErrorAt > h.lastOk);
     $('#poll-state').textContent = errNewer ? `OpenHands poll failing: ${h.lastError}` : h.lastOk ? `synced ${ago(h.lastOk)}` : 'first sync…';
     $('#poll-state').classList.toggle('error', !!errNewer);
+    renderAccount(r.account);
     renderList();
     if (state.selected) {
       if (!state.items.some(v => v.id === state.selected)) {

@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { db, q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { summarize } from './summarize.js';
+import { syncAccount } from './account.js';
 
 export const bus = new EventEmitter();
 bus.setMaxListeners(1000);
@@ -218,6 +219,7 @@ function noteError(e) {
 
 let lastActive = 0;
 let lastList = 0;
+let lastAccount = 0;
 let running = false;
 const forceRefresh = new Set();
 
@@ -232,6 +234,12 @@ async function tick() {
     const t = now();
     const anyActive = activeIds().length > 0 || q.pendingTasks.all().length > 0;
     let changed = false;
+    // On its own clock and first (three small requests that never throw), so a slow or failing conversation sync does
+    // not hold it up. Never kicked by a start, since OpenHands counts a new sandbox only after a while.
+    if (t - lastAccount >= config.accountIntervalSec * 1000) {
+      lastAccount = t;
+      await syncAccount();
+    }
     if (t - lastList >= (anyActive ? config.listIntervalSec : config.idleListIntervalSec) * 1000) {
       lastList = t;
       changed = (await syncList()) || changed;

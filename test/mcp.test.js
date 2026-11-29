@@ -63,3 +63,17 @@ test('tools/call send_message without an id is an error', async () => {
   assert.equal(body.result.isError, true);
   assert.equal(body.result.content[0].text, 'id is required');
 });
+
+test('get_account is listed read-only and passes refresh through', async () => {
+  const seen = [];
+  const { ops } = fakeOps({ account: async a => { seen.push(a); return { text: 'plan: free plan\nsandboxes: 2/20 used today' }; } });
+  const mcp = createMcp(ops);
+  const list = await call(mcp, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const tool = list.result.tools.find(t => t.name === 'get_account');
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  const body = await call(mcp, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_account', arguments: { refresh: true } } });
+  assert.equal(body.result.content[0].text, 'plan: free plan\nsandboxes: 2/20 used today');
+  await call(mcp, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_account', arguments: {} } });
+  assert.deepEqual(seen, [{ refresh: true }, { refresh: false }]);
+});
