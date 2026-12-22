@@ -674,7 +674,10 @@ async function message(req, res, id) {
 
 async function checkpointRoute(req, res, url, id) {
   let body;
-  try { body = JSON.parse(await readBody(req, 16 * 1024)); } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const raw = (await readBody(req, 16 * 1024)).trim();
+    body = raw ? JSON.parse(raw) : {};
+  } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
   try {
     const r = await checkpointNow(id, { branch: body?.branch, resume: body?.resume !== false });
     const { text: out, ...json } = r;
@@ -684,7 +687,10 @@ async function checkpointRoute(req, res, url, id) {
 
 async function cancelRoute(req, res, url, id) {
   let body;
-  try { body = JSON.parse(await readBody(req, 16 * 1024)); } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const raw = (await readBody(req, 16 * 1024)).trim();
+    body = raw ? JSON.parse(raw) : {};
+  } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
   try {
     const r = await cancelTask(id, { pushWip: body?.push_wip !== false, pauseSandbox: body?.pause_sandbox !== false });
     const { text: out, ...json } = r;
