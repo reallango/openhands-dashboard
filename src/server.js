@@ -4,13 +4,15 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { config, checkConfig } from './config.js';
-import { q } from './db.js';
+import { q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
 import { iterationLimitHit, iterationsFor } from './budget.js';
-import { resolveCheckpointSettings } from './checkpoint.js';
+import {
+  checkpointText, redact, resolveCheckpointSettings, runCheckpoint, withTimeout,
+} from './checkpoint.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
-import { ACTIVE, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
+import { ACTIVE, bus, health, noteMessageSent, recordChange, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
   COOKIE, createSession, destroySession, getSession, loginBlockedFor, noteLoginFailure, noteLoginSuccess,
   parseCookies, safeEqual, sessionCookie, validHashFormat, verifyPassword,
@@ -158,8 +160,12 @@ const warnFrom = () => (config.budgetWarnPct.length ? Math.min(...config.budgetW
 
 // The age is the time since the last activity; for a task that is still going, the start time is shown too.
 function ageText(v) {
-  if (ACTIVE.has(v.status)) return `(started ${ago(v.created_at)} ago, last activity ${ago(v.last_activity)} ago)`;
-  return `${ago(v.last_activity)} ago`;
+  const last = ago(v.last_activity);
+  const started = ago(v.created_at);
+  if (ACTIVE.has(v.status)) {
+    return `(${started === '-' ? 'start unknown' : `started ${started} ago`}, ${last === '-' ? 'no activity yet' : `last activity ${last} ago`})`;
+  }
+  return last === '-' ? 'age unknown' : `${last} ago`;
 }
 
 // used/max of the current run, and how close that is to the cap. Only meaningful while the run is going or failed.
@@ -497,6 +503,82 @@ async function startTask(body = {}) {
     max_budget_usd: maxBudgetUsd != null ? Number(maxBudgetUsd) : null, checkpoint, sandboxes_left: quota ? quota.remaining : null };
 }
 
+// The conversation behind an id that may be a conversation id, a start task id or a prefix of either.
+function conversationRef(rawId) {
+  const ref = resolveId(rawId);
+  if (!ref || ref.unknown) throw new UserError('Unknown conversation', 404);
+  const id = ref.convId || (ref.taskId && q.getTask.get(ref.taskId)?.conversation_id);
+  if (!id) throw new UserError('That start task has no conversation yet', 409);
+  if (!q.getConv.get(id)) throw new UserError('Unknown conversation', 404);
+  return id;
+}
+
+async function checkpointNow(rawId, { branch, resume = true } = {}) {
+  const id = conversationRef(rawId);
+  let r;
+  try {
+    r = await runCheckpoint(id, { reason: 'manual', resume: !!resume, branch });
+  } catch (e) {
+    if (e.status === 404) throw new UserError('Unknown conversation', 404);
+    throw new UserError(redact(e.message), e.status || 400);
+  }
+  return { conversation_id: id, ...r, text: checkpointText(id, r) };
+}
+
+// Push the work in progress, stop the agent and park the sandbox. The steps are reported one by one; a failing step
+// never stops the next one, because a cancellation that half-happened must still end in a stopped conversation.
+async function cancelTask(rawId, { pushWip = true, pauseSandbox = true } = {}) {
+  const id = conversationRef(rawId);
+  const row = q.getConv.get(id);
+  const steps = { checkpoint: null, interrupted: false, paused: false };
+  if (row.cancelled_at) {
+    const at = new Date(row.cancelled_at).toISOString();
+    return { conversation_id: id, status: 'cancelled', already_cancelled: true, ...steps,
+      text: `already cancelled at ${at}; nothing to do` };
+  }
+  let conv = null;
+  let convError = null;
+  try { conv = await oh.conversation(id); } catch (e) { convError = redact(e.message); }
+
+  const running = conv?.sandbox_status === 'RUNNING';
+  if (pushWip && running) {
+    try { steps.checkpoint = await withTimeout(runCheckpoint(id, { reason: 'cancel' }), 90_000); }
+    catch (e) { steps.checkpoint = { ok: false, error: redact(e.message, [conv.session_api_key]) }; }
+  }
+  if (running) {
+    try {
+      await oh.interrupt(conv);
+      steps.interrupted = true;
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) {
+        // Older agent servers have no interrupt route; pause lets the current step finish instead.
+        try { await oh.pauseConversation(conv); steps.interrupted = true; } catch (e2) { steps.interrupt_error = redact(e2.message); }
+      } else {
+        steps.interrupt_error = redact(e.message);
+      }
+    }
+  }
+  if (pauseSandbox && conv?.sandbox_id) {
+    try { await oh.pauseSandbox(conv.sandbox_id); steps.paused = true; } catch (e) { steps.pause_error = redact(e.message); }
+  }
+  recordChange(id, 'status', row.status, 'cancelled');
+  saveConv(id, { status: 'cancelled', cancelled_at: Date.now() });
+  bus.emit('change');
+
+  const checkpointLine = !pushWip ? 'skipped (push_wip=false)'
+    : !running ? `skipped (sandbox is ${conv?.sandbox_status ?? 'unknown'})`
+      : checkpointText(id, steps.checkpoint);
+  const text = [
+    `cancelled ${id}`,
+    `checkpoint: ${checkpointLine}`,
+    `interrupted: ${steps.interrupted ? 'yes' : 'no'}${steps.interrupt_error ? ` (${steps.interrupt_error})` : ''}`,
+    `sandbox paused: ${steps.paused ? 'yes' : 'no'}${steps.pause_error ? ` (${steps.pause_error})` : ''}`,
+    ...(convError ? [`note: could not read the conversation: ${convError}`] : []),
+    'status: cancelled',
+  ].join('\n');
+  return { conversation_id: id, status: 'cancelled', already_cancelled: false, ...steps, text };
+}
+
 async function sendMessage(rawId, text) {
   const ref = resolveId(rawId);
   if (ref?.taskId && !ref.convId) throw new UserError('That start task has no conversation yet', 409);
@@ -563,6 +645,26 @@ async function message(req, res, id) {
   try { send(res, 200, await sendMessage(id, body?.text)); } catch (e) { return sendErr(res, e); }
 }
 
+async function checkpointRoute(req, res, url, id) {
+  let body;
+  try { body = JSON.parse(await readBody(req, 16 * 1024)); } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const r = await checkpointNow(id, { branch: body?.branch, resume: body?.resume !== false });
+    const { text: out, ...json } = r;
+    return wantsJson(url) ? send(res, 200, json) : text(res, 200, out);
+  } catch (e) { return sendErr(res, e); }
+}
+
+async function cancelRoute(req, res, url, id) {
+  let body;
+  try { body = JSON.parse(await readBody(req, 16 * 1024)); } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const r = await cancelTask(id, { pushWip: body?.push_wip !== false, pauseSandbox: body?.pause_sandbox !== false });
+    const { text: out, ...json } = r;
+    return wantsJson(url) ? send(res, 200, json) : text(res, 200, out);
+  } catch (e) { return sendErr(res, e); }
+}
+
 async function login(req, res) {
   if (!sameOrigin(req)) return fail(res, 403, 'Cross-origin request refused');
   const ip = req.socket.remoteAddress || '?';
@@ -598,6 +700,8 @@ const mcp = createMcp({
   send: sendMessage,
   account: accountTool,
   state: stateData,
+  checkpoint: checkpointNow,
+  cancel: cancelTask,
 });
 
 // The MCP endpoint takes only the API token (no browser session, so no CSRF exposure) and refuses cross-origin
@@ -690,6 +794,10 @@ async function handle(req, res) {
   if (m && method === 'GET') return events(req, res, url, convIdOf(m[1]));
   m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/messages$/);
   if (m && method === 'POST') return message(req, res, m[1]);
+  m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/checkpoint$/);
+  if (m && method === 'POST') return checkpointRoute(req, res, url, m[1]);
+  m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/cancel$/);
+  if (m && method === 'POST') return cancelRoute(req, res, url, m[1]);
   m = p.match(/^\/api\/conversations\/([\w-]{8,64})$/);
   if (m && method === 'GET') {
     const c = q.getConv.get(convIdOf(m[1]));
@@ -717,5 +825,8 @@ function main() {
 
 // The formatting and waiting helpers are exported for the tests; the HTTP server only starts when this file is the
 // program that was run (node src/server.js), not when a test imports it.
-export { allTasks, convView, describeChange, line, resolveId, startTask, stateData, stateFor, stateText, summaryText, waitFor };
+export {
+  allTasks, cancelTask, checkpointNow, convView, describeChange, line, resolveId, startTask, stateData, stateFor, stateText,
+  summaryText, waitFor,
+};
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();

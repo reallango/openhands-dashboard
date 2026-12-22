@@ -8,7 +8,9 @@ const INSTRUCTIONS = `Tools for following OpenHands Cloud agent conversations th
 - list_tasks: one line per active or recent task (id, status, time since the last activity, repo@branch, PR, title, used/max iterations of the current run, latest step), then an account line (plan, daily sandboxes used/left and reset time, credits). Ends with cursor=N.
 - wait_for_tasks: blocks until one of the listed tasks does something from \`events\` (default: finishes, errors, gets stuck or stalled, waits for input, opens a PR, hits a budget warning, is cancelled, or its start fails), or the timeout passes. One call replaces repeated polling. Pass the returned cursor as since to keep waiting; pass events to choose what wakes it (add checkpoint for checkpoint pushes). Clients that send a progress token can wait up to 1800 s in one call; others are capped at 280 s.
 - get_steps: the steps of one conversation, when something looks wrong.
-- get_state: everything about one conversation in one call: ids, status and when it changed, the current run's iteration budget, the full text of the latest agent message, the latest error, PRs, cost. checkpoints and git are placeholders for now.
+- get_state: everything about one conversation in one call: ids, status and when it changed, the current run's iteration budget, the full text of the latest agent message, the latest error, PRs, cost, the last checkpoints, and the sandbox's git state (branch, HEAD, uncommitted files, unpushed commits; live=false to skip the probe).
+- checkpoint_now: pushes the work in progress to a safe wip/<conversation id> branch now, without touching the agent's branch, HEAD, index or working tree. Automatic checkpoints (every N iterations, at a budget level, and on error) happen only for conversations started here with start_task.
+- cancel_task: pushes a last checkpoint (push_wip), interrupts the agent (interrupt, falling back to pause), pauses the sandbox (pause_sandbox) and marks the conversation cancelled. A follow-up message restarts it. This is destructive: the agent stops where it is.
 - start_task: starts a new OpenHands conversation. It uses one of the daily sandboxes (and credits on a paid plan) and is refused when the daily sandbox limit is used up. Optional max_budget_usd caps the run's spend (max_budget_per_run). Pass its start_task_id to wait_for_tasks.
 - send_message: sends a follow-up user message to an existing conversation (resumes it if paused), e.g. to ask it to commit, push and open the PR; then wait_for_tasks with the returned since.
 - get_account: the OpenHands account in detail: plan, daily sandbox limit/used/left and exact reset time, credits, subscription, when it was checked. Use it before starting several tasks.
@@ -16,6 +18,8 @@ IDs can be conversation ids, start-task ids, or their first 8+ characters; repli
 The iteration cap (max_iteration_per_run, 500 by default) is PER RUN, not per conversation: a follow-up message starts a new run whose counter restarts at 0, while the conversation's context window is kept. A line shows it used/max of the current run.`;
 
 const SILENT_MAX_SEC = 280;
+
+const withoutText = ({ text: _text, ...rest }) => rest;
 
 const READ_ONLY ={ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
@@ -96,6 +100,40 @@ export const TOOLS = [
     annotations: READ_ONLY,
   },
   {
+    name: 'checkpoint_now',
+    title: 'Push a checkpoint of a conversation',
+    description: 'Pushes the conversation\'s work in progress to a safe wip/ branch now (default wip/<conversation id first 8>), as a commit built from a throwaway index: the agent\'s branch, HEAD, index and working tree are not touched. Files over the size limit are left out and named. resume (default true) wakes a paused sandbox first. Returns the branch, the commit and the number of files, or says that the branch already holds this state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Conversation id, start-task id, or an 8+ character prefix.' },
+        branch: { type: 'string', description: 'Target branch, wip/<name>. Default: wip/<conversation id first 8>.' },
+        resume: { type: 'boolean', description: 'Wake a paused sandbox first (default true).' },
+        format: { type: 'string', enum: ['text', 'json'], description: 'text (default) or json.' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'cancel_task',
+    title: 'Cancel a conversation and park its sandbox',
+    description: 'Stops a conversation: pushes a last checkpoint (push_wip, default true), interrupts the running agent (interrupt, falling back to pause on older servers), pauses the sandbox (pause_sandbox, default true) and marks the conversation cancelled. The status stays cancelled until a message is sent, which restarts the task with a fresh run. Destructive: the agent stops where it is; the checkpoint is the only copy of uncommitted work. Idempotent: cancelling twice does nothing the second time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Conversation id, start-task id, or an 8+ character prefix.' },
+        push_wip: { type: 'boolean', description: 'Push a checkpoint before stopping (default true).' },
+        pause_sandbox: { type: 'boolean', description: 'Pause the sandbox afterwards (default true).' },
+        format: { type: 'string', enum: ['text', 'json'], description: 'text (default) or json.' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
     name: 'start_task',
     title: 'Start an OpenHands task',
     description: 'Starts a new OpenHands Cloud conversation on a GitHub repository with the given brief. This spends OpenHands credits. Returns the start_task_id to pass to wait_for_tasks.',
@@ -107,6 +145,18 @@ export const TOOLS = [
         title: { type: 'string', description: 'Conversation title.' },
         brief: { type: 'string', description: 'The full task description for the agent.' },
         max_budget_usd: { type: 'number', minimum: 0, description: 'Optional hard ceiling in US dollars for this run (sent as max_budget_per_run). Omit to use the account default.' },
+        checkpoint: {
+          type: 'object',
+          description: 'Automatic checkpoints for this conversation (default: on, every 50 iterations, at 80% of the run, and on error).',
+          properties: {
+            enabled: { type: 'boolean', description: 'Turn automatic checkpoints on or off (default: CHECKPOINTS, on).' },
+            branch: { type: 'string', description: 'Target branch, wip/<name> (default wip/<conversation id first 8>).' },
+            every_n_iterations: { type: 'integer', minimum: 1, description: 'Checkpoint after this many more iterations (default CHECKPOINT_EVERY, 50).' },
+            on_error: { type: 'boolean', description: 'Checkpoint when the conversation goes to error, stuck or stalled (default true).' },
+            on_budget_pct: { type: 'integer', minimum: 1, maximum: 100, description: 'Checkpoint once per run at this share of the iteration cap (default CHECKPOINT_AT_PCT, 80).' },
+          },
+          additionalProperties: false,
+        },
       },
       required: ['brief'],
       additionalProperties: false,
@@ -180,6 +230,16 @@ export function createMcp(ops) {
         if (!args.id) throw Object.assign(new Error('id is required'), { status: 400 });
         const r = await ops.state(String(args.id));
         return args.format === 'json' ? JSON.stringify(r.json, null, 2) : r.text;
+      }
+      case 'checkpoint_now': {
+        if (!args.id) throw Object.assign(new Error('id is required'), { status: 400 });
+        const r = await ops.checkpoint(String(args.id), { branch: args.branch, resume: args.resume !== false });
+        return args.format === 'json' ? JSON.stringify(withoutText(r), null, 2) : r.text;
+      }
+      case 'cancel_task': {
+        if (!args.id) throw Object.assign(new Error('id is required'), { status: 400 });
+        const r = await ops.cancel(String(args.id), { pushWip: args.push_wip !== false, pauseSandbox: args.pause_sandbox !== false });
+        return args.format === 'json' ? JSON.stringify(withoutText(r), null, 2) : r.text;
       }
       case 'start_task': {
         const r = await ops.start(args);

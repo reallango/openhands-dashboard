@@ -141,3 +141,53 @@ test('the server info and instructions carry the new version and the per-run cap
   assert.match(body.result.instructions, /PER RUN, not per conversation/);
   assert.match(body.result.instructions, /get_state/);
 });
+
+test('checkpoint_now and cancel_task are listed with the documented schemas and annotations', async () => {
+  const { ops } = fakeOps();
+  const list = await call(createMcp(ops), { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const byName = Object.fromEntries(list.result.tools.map(t => [t.name, t]));
+  assert.ok(byName.checkpoint_now && byName.cancel_task);
+
+  assert.deepEqual(byName.checkpoint_now.inputSchema.required, ['id']);
+  assert.deepEqual(Object.keys(byName.checkpoint_now.inputSchema.properties), ['id', 'branch', 'resume', 'format']);
+  assert.equal(byName.checkpoint_now.annotations.readOnlyHint, false);
+  assert.equal(byName.checkpoint_now.annotations.destructiveHint, false);
+  assert.equal(byName.checkpoint_now.annotations.idempotentHint, true);
+
+  assert.deepEqual(byName.cancel_task.inputSchema.required, ['id']);
+  assert.deepEqual(Object.keys(byName.cancel_task.inputSchema.properties), ['id', 'push_wip', 'pause_sandbox', 'format']);
+  assert.equal(byName.cancel_task.annotations.readOnlyHint, false);
+  assert.equal(byName.cancel_task.annotations.destructiveHint, true);
+  assert.equal(byName.cancel_task.annotations.idempotentHint, true);
+
+  assert.ok(byName.start_task.inputSchema.properties.checkpoint, 'start_task takes checkpoint settings');
+  assert.equal(byName.start_task.inputSchema.properties.checkpoint.properties.every_n_iterations.type, 'integer');
+});
+
+test('checkpoint_now and cancel_task pass their flags and return text or json', async () => {
+  const seen = [];
+  const { ops } = fakeOps({
+    checkpoint: async (id, o) => {
+      seen.push(['checkpoint', id, o]);
+      return { conversation_id: id, ok: true, branch: 'wip/x', sha: 'abcdef1', files: 2, text: 'checkpoint pushed: wip/x @ abcdef1 (2 files)' };
+    },
+    cancel: async (id, o) => {
+      seen.push(['cancel', id, o]);
+      return { conversation_id: id, status: 'cancelled', interrupted: true, paused: true, text: 'cancelled x' };
+    },
+  });
+  const mcp = createMcp(ops);
+
+  const t = await call(mcp, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'checkpoint_now', arguments: { id: 'c1', branch: 'wip/x', resume: false } } });
+  assert.equal(t.result.content[0].text, 'checkpoint pushed: wip/x @ abcdef1 (2 files)');
+  assert.deepEqual(seen[0], ['checkpoint', 'c1', { branch: 'wip/x', resume: false }]);
+
+  const j = await call(mcp, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cancel_task', arguments: { id: 'c1', push_wip: false, format: 'json' } } });
+  const obj = JSON.parse(j.result.content[0].text);
+  assert.equal(obj.status, 'cancelled');
+  assert.equal(obj.text, undefined, 'the text form is not repeated in the object');
+  assert.deepEqual(seen[1], ['cancel', 'c1', { pushWip: false, pauseSandbox: true }]);
+
+  const missing = await call(mcp, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cancel_task', arguments: {} } });
+  assert.equal(missing.result.content[0].text, 'id is required');
+});
