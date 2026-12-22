@@ -106,3 +106,11 @@ test('a sandbox that fails while resuming says the message was not sent', async 
   ]);
   await assert.rejects(oh.sendMessage(CONV, 'hello'), /went to ERROR while starting; the message was not sent/);
 });
+
+test('start sends max_budget_per_run only when it was asked for', async () => {
+  const calls = stub([{ method: 'POST', path: '/api/v1/app-conversations', reply: { id: 'task-1', status: 'WORKING' } }]);
+  await oh.start({ repo: 'a/b', branch: 'main', brief: 'x' });
+  assert.equal('max_budget_per_run' in calls[0].body, false);
+  await oh.start({ repo: 'a/b', branch: 'main', brief: 'x', maxBudgetUsd: 3 });
+  assert.equal(calls[1].body.max_budget_per_run, 3);
+});

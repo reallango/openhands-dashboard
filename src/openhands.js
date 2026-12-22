@@ -115,12 +115,15 @@ export const oh = {
     if (since) qs.set('timestamp__gte', since);
     return call('GET', `/conversation/${encodeURIComponent(convId)}/events/search?${qs}`);
   },
-  start: ({ repo, branch, brief, title }) => call('POST', '/app-conversations', {
+  // max_budget_per_run is the only spending ceiling the start request takes; there is no max-iterations field, so it
+  // is only sent when the caller asked for it (an undefined value would override the account default).
+  start: ({ repo, branch, brief, title, maxBudgetUsd }) => call('POST', '/app-conversations', {
     initial_message: { content: [{ type: 'text', text: brief }], run: true },
     selected_repository: repo,
     selected_branch: branch,
     git_provider: 'github',
     title: title || undefined,
+    ...(maxBudgetUsd != null ? { max_budget_per_run: maxBudgetUsd } : {}),
   }),
   sendMessage: async (conversationId, text) => {
     const id = String(conversationId);

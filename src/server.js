@@ -213,15 +213,37 @@ function viewFor(ref) {
   return t ? taskView(t) : { id: ref.taskId || ref.convId, status: 'unknown', title: '', prs: [] };
 }
 
-function isAlertChange(ch) {
-  if (ch.what === 'status') return ALERT.has(ch.new);
-  if (ch.what === 'pr') return true;
-  if (ch.what === 'start') return ch.new === 'ERROR';
-  if (ch.what === 'budget') return true;
-  return false;
+// The kinds of change a waiter can ask for. checkpoint exists for part 2 and is deliberately not a default: the
+// checkpoint pushes will be frequent, and waking a waiter for each one would be noise.
+const EVENT_KINDS = ['finished', 'error', 'stuck', 'waiting', 'stalled', 'pr', 'budget', 'cancelled', 'checkpoint', 'start_error'];
+const DEFAULT_EVENTS = ['finished', 'error', 'stuck', 'waiting', 'stalled', 'pr', 'start_error', 'budget', 'cancelled'];
+
+function changeKind(ch) {
+  if (ch.what === 'status') return ch.new;
+  if (ch.what === 'pr') return 'pr';
+  if (ch.what === 'budget') return 'budget';
+  if (ch.what === 'start') return ch.new === 'ERROR' ? 'start_error' : null;
+  if (ch.what === 'cancelled' || ch.what === 'checkpoint') return ch.what;
+  return null;
 }
 
-function matchingChanges(refs, since) {
+// `events` is an array of kind names, a comma-separated string, or nothing (the default list).
+function parseEventKinds(events) {
+  if (events == null || events === '') return DEFAULT_EVENTS;
+  const names = (Array.isArray(events) ? events : String(events).split(',')).map(s => String(s).trim()).filter(Boolean);
+  if (!names.length) return DEFAULT_EVENTS;
+  const unknown = names.filter(n => !EVENT_KINDS.includes(n));
+  if (unknown.length) {
+    throw new UserError(`Unknown event kind${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}. Allowed: ${EVENT_KINDS.join(', ')}`, 400);
+  }
+  return names;
+}
+
+function isAlertChange(ch) {
+  return DEFAULT_EVENTS.includes(changeKind(ch));
+}
+
+function matchingChanges(refs, since, kinds = DEFAULT_EVENTS) {
   const ids = new Set();
   for (const r of refs) {
     if (r.unknown) ids.add(r.unknown);
@@ -229,7 +251,7 @@ function matchingChanges(refs, since) {
     const convId = r.convId || (r.taskId && q.getTask.get(r.taskId)?.conversation_id);
     if (convId) ids.add(convId);
   }
-  return q.changesSince.all(since).filter(ch => isAlertChange(ch) && (!refs.length || ids.has(ch.task_id)));
+  return q.changesSince.all(since).filter(ch => kinds.includes(changeKind(ch)) && (!refs.length || ids.has(ch.task_id)));
 }
 
 function describeChange(ch) {
@@ -266,30 +288,75 @@ function summaryText({ all = false } = {}) {
   return { cursor, items, text: `${lines.length ? lines.join('\n') : 'no active or recent tasks'}${acctLine ? `\n${acctLine}` : ''}\ncursor=${cursor}${stale}` };
 }
 
-// Resolves when one of the tasks reaches an alert state (or on timeout / abort).
-function waitFor({ ids = [], timeoutSec = 600, since } = {}, signal) {
+// Absolute ISO time from either an OpenHands timestamp string or a milliseconds number (change rows store the latter).
+function toIso(t) {
+  if (typeof t === 'number' && Number.isFinite(t)) return new Date(t).toISOString();
+  const v = ms(t);
+  return Number.isFinite(v) ? new Date(v).toISOString() : null;
+}
+
+// When the task reached its current status: the last 'status' change row, else the start task's last 'start' row.
+function statusSince(v) {
+  const own = v.id && q.getConv.get(v.id) ? q.lastChange.get(v.id, 'status') : null;
+  const started = !own && v.start_task_id ? q.lastChange.get(v.start_task_id, 'start') : null;
+  return toIso(own?.at ?? started?.at);
+}
+
+// The JSON shape of a wait reply (also used by get_state's neighbours); timestamps are absolute ISO strings.
+function waitJson(reason, cursor, changes, views) {
+  return {
+    timed_out: reason === 'timeout',
+    reason,
+    cursor,
+    changes: changes.map(ch => {
+      const ref = resolveId(ch.task_id);
+      const convId = ref?.convId ?? null;
+      return {
+        seq: ch.seq,
+        at: new Date(ch.at).toISOString(),
+        task_id: ch.task_id,
+        conversation_id: convId,
+        start_task_id: ref?.taskId ?? (convId ? q.getConv.get(convId)?.start_task_id ?? null : null),
+        kind: changeKind(ch),
+        old: ch.old,
+        new: ch.new,
+        text: describeChange(ch),
+      };
+    }),
+    tasks: views.map(v => ({ ...v, started_at: toIso(v.created_at), last_activity_at: toIso(v.last_activity), status_since: statusSince(v) })),
+  };
+}
+
+// Resolves when one of the tasks reaches one of the requested kinds of change (or on timeout / abort).
+function waitFor({ ids = [], timeoutSec = 600, since, events, format = 'text' } = {}, signal) {
   const refs = ids.map(resolveId);
-  const timeout = Math.min(Math.max(Number(timeoutSec) || 600, 1), 1800) * 1000;
+  const kinds = parseEventKinds(events);
+  const seconds = Math.min(Math.max(Number(timeoutSec) || 600, 1), 1800);
+  const timeout = seconds * 1000;
   const hasSince = since != null && since !== '';
   const from = hasSince ? Number(since) || 0 : q.maxChange.get().seq;
 
   const result = (reason, changes) => {
     const cursor = q.maxChange.get().seq;
     const views = refs.map(viewFor);
-    const head = reason === 'timeout' ? 'timeout (no change)' : reason === 'aborted' ? 'aborted'
+    const json = waitJson(reason, cursor, changes, views);
+    const head = reason === 'timeout'
+      // A timeout says nothing about the task, so the agent's latest command (which looks like news) is left out.
+      ? `timeout after ${seconds}s: no matching event (cursor unchanged: ${cursor})`
+      : reason === 'aborted' ? 'aborted'
       : changes.length ? changes.map(c => `changed: ${describeChange(c)}`).join('\n') : `already ${reason}`;
     // The task lines show the start task id shortened; the ids line under them gives both in full, so a caller can
     // keep waiting with whichever id it has.
-    const body = [head, `cursor=${cursor}`, ...views.map(v => line(v)), ...views.map(idsLine)];
-    return { reason, cursor, changes: changes.map(describeChange), tasks: views, text: body.join('\n') };
+    const body = [head, `cursor=${cursor}`, ...views.map(v => line(v, { step: reason !== 'timeout' })), ...views.map(idsLine)];
+    return { ...json, text: body.join('\n') };
   };
 
-  // Without `since`, a task that is already in an alert state answers at once, so a wait never hangs on a finished task.
+  // Without `since`, a task that is already in a requested state answers at once, so a wait never hangs on a done task.
   if (!hasSince && refs.length) {
-    const done = refs.map(viewFor).filter(v => ALERT.has(v.status));
+    const done = refs.map(viewFor).filter(v => kinds.includes(v.status));
     if (done.length) return Promise.resolve(result(done.map(v => v.status).join(','), []));
   }
-  const now = matchingChanges(refs, from);
+  const now = matchingChanges(refs, from, kinds);
   if (now.length) return Promise.resolve(result('changed', now));
 
   return new Promise(resolve => {
@@ -302,12 +369,76 @@ function waitFor({ ids = [], timeoutSec = 600, since } = {}, signal) {
       signal?.removeEventListener('abort', onAbort);
       resolve(result(reason, ch));
     };
-    const check = () => { const ch = matchingChanges(refs, from); if (ch.length) finish('changed', ch); };
+    const check = () => { const ch = matchingChanges(refs, from, kinds); if (ch.length) finish('changed', ch); };
     const onAbort = () => finish('aborted', []);
     const timer = setTimeout(() => finish('timeout', []), timeout);
     bus.on('change', check);
     signal?.addEventListener('abort', onAbort);
   });
+}
+
+// ---------- get_state ----------
+// Everything known about one conversation in one call: ids, status and when it changed, the run's iteration budget,
+// the latest agent message and error. checkpoints and git are placeholders that part 2 fills in.
+function stateFor(rawId) {
+  const ref = resolveId(rawId);
+  const convId = ref?.convId || (ref?.taskId && q.getTask.get(ref.taskId)?.conversation_id);
+  const c = convId && q.getConv.get(convId);
+  if (!c) throw new UserError('Unknown conversation', 404);
+  const v = convView(c);
+  const msg = q.lastAgentMessage.get(c.id);
+  const err = q.lastError.get(c.id);
+  return {
+    conversation_id: c.id,
+    start_task_id: c.start_task_id ?? ref.taskId ?? null,
+    title: c.title || '(untitled)',
+    status: c.status || 'setting up',
+    status_since: statusSince(v),
+    execution_status: c.execution_status,
+    sandbox_status: c.sandbox_status,
+    repo: c.repo,
+    base_branch: c.branch,
+    prs: v.prs.map(n => ({ number: n, url: c.repo ? `https://github.com/${c.repo}/pull/${n}` : null })),
+    cost: c.cost,
+    model: c.model,
+    created_at: c.created_at,
+    updated_at: c.updated_at,
+    last_activity_at: toIso(v.last_activity),
+    iterations: v.iterations,
+    last_agent_message: msg?.body ?? null,
+    last_error: err ? { title: err.title, body: err.body } : null,
+    // PART 2 PLACEHOLDER: checkpoint commits and the sandbox's git state are not implemented in part 1.
+    checkpoints: [],
+    git: { available: false, reason: 'not implemented in part 1' },
+  };
+}
+
+function stateText(s) {
+  const it = s.iterations;
+  const lines = [
+    `conversation_id: ${s.conversation_id}`,
+    `start_task_id: ${s.start_task_id ?? '(none)'}`,
+    `title: ${s.title}`,
+    `status: ${s.status}${s.status_since ? ` since ${s.status_since}` : ''}`,
+    `execution_status: ${s.execution_status ?? '-'}; sandbox_status: ${s.sandbox_status ?? '-'}`,
+    `repo: ${s.repo ?? '-'}; base_branch: ${s.base_branch ?? '-'}`,
+    `prs: ${s.prs.length ? s.prs.map(p => `#${p.number} ${p.url}`).join(', ') : 'none'}`,
+    `cost: ${s.cost != null ? `$${Number(s.cost).toFixed(4)}` : '-'}; model: ${s.model ?? '-'}`,
+    `created_at: ${s.created_at ?? '-'}; updated_at: ${s.updated_at ?? '-'}; last_activity_at: ${s.last_activity_at ?? '-'}`,
+    `iterations: ${it.used}/${it.max} of this run (${it.left} left, ${it.pct}%)`,
+  ];
+  if (s.last_error) lines.push(`last_error: ${s.last_error.title}${s.last_error.body ? `\n  ${s.last_error.body.replace(/\n/g, '\n  ')}` : ''}`);
+  else lines.push('last_error: none');
+  if (s.last_agent_message) lines.push(`last_agent_message:\n${s.last_agent_message.replace(/\n/g, '\n  ')}`);
+  else lines.push('last_agent_message: none');
+  lines.push('checkpoints: none yet (part 2 adds them)');
+  lines.push(`git: not available (${s.git.reason})`);
+  return lines.join('\n');
+}
+
+function stateData(rawId) {
+  const json = stateFor(rawId);
+  return { json, text: stateText(json) };
 }
 
 const lastOnDemand = new Map();
@@ -338,20 +469,26 @@ async function startTask(body = {}) {
   const branch = String(body.branch || config.defaultBranch).trim();
   const brief = String(body.brief || body.text || '').trim();
   const title = body.title ? String(body.title).trim().slice(0, 200) : undefined;
+  const maxBudgetUsd = body.max_budget_usd ?? body.maxBudgetUsd;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new UserError('repo must look like owner/name');
   if (!/^[\w./-]{1,200}$/.test(branch)) throw new UserError('branch is not valid');
   if (!brief || brief.length > 200_000) throw new UserError('brief is required (max 200000 characters)');
+  if (maxBudgetUsd != null && !(Number.isFinite(Number(maxBudgetUsd)) && Number(maxBudgetUsd) > 0)) {
+    throw new UserError('max_budget_usd must be a positive number of US dollars');
+  }
   // The count only grows until reset_at, so a 0 seen earlier today still holds (quotaNow undoes it once the reset passed).
   const quota = quotaNow();
   if (quota && quota.remaining <= 0) {
     throw new UserError(`The daily sandbox limit is used up (${quota.used_today}/${quota.daily_limit}); it resets at ${quota.reset_at || 'the next reset'}`, 429);
   }
   let task;
-  try { task = await oh.start({ repo, branch, brief, title }); } catch (e) { throw new UserError(e.message, 502); }
+  try { task = await oh.start({ repo, branch, brief, title, maxBudgetUsd: maxBudgetUsd != null ? Number(maxBudgetUsd) : undefined }); }
+  catch (e) { throw new UserError(e.message, 502); }
   if (!task?.id) throw new UserError('OpenHands did not return a start task', 502);
   trackStartTask(task, { repo, branch, title });
   // As of the last account check, so this new sandbox is not counted yet.
-  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch, sandboxes_left: quota ? quota.remaining : null };
+  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch,
+    max_budget_usd: maxBudgetUsd != null ? Number(maxBudgetUsd) : null, sandboxes_left: quota ? quota.remaining : null };
 }
 
 async function sendMessage(rawId, text) {
@@ -386,11 +523,15 @@ function summary(req, res, url) {
 async function wait(req, res, url) {
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  const r = await waitFor({
-    ids: (url.searchParams.get('ids') || '').split(',').map(s => s.trim()).filter(Boolean),
-    timeoutSec: url.searchParams.get('timeout'),
-    since: url.searchParams.get('since'),
-  }, ac.signal);
+  let r;
+  try {
+    r = await waitFor({
+      ids: (url.searchParams.get('ids') || '').split(',').map(s => s.trim()).filter(Boolean),
+      timeoutSec: url.searchParams.get('timeout'),
+      since: url.searchParams.get('since'),
+      events: url.searchParams.get('events'),
+    }, ac.signal);
+  } catch (e) { return sendErr(res, e); }
   if (r.reason === 'aborted' || res.destroyed) return;
   const { text: body, ...json } = r;
   return wantsJson(url) ? send(res, 200, json) : text(res, 200, body);
@@ -450,6 +591,7 @@ const mcp = createMcp({
   start: startTask,
   send: sendMessage,
   account: accountTool,
+  state: stateData,
 });
 
 // The MCP endpoint takes only the API token (no browser session, so no CSRF exposure) and refuses cross-origin
@@ -517,6 +659,12 @@ async function handle(req, res) {
     return send(res, 200, who.kind === 'session' ? { user: config.adminUser, csrf: who.session.csrf, defaultRepo: config.defaultRepo, defaultBranch: config.defaultBranch } : { user: 'api-token' });
   }
   if (method === 'GET' && p === '/api/summary') return summary(req, res, url);
+  if (method === 'GET' && p === '/api/state') {
+    try {
+      const r = stateData(url.searchParams.get('id'));
+      return wantsJson(url) ? send(res, 200, r.json) : text(res, 200, r.text);
+    } catch (e) { return sendErr(res, e); }
+  }
   if (method === 'GET' && p === '/api/wait') return wait(req, res, url);
   if (method === 'GET' && p === '/api/health') return send(res, 200, health);
   if (method === 'GET' && p === '/api/account') {
@@ -563,5 +711,5 @@ function main() {
 
 // The formatting and waiting helpers are exported for the tests; the HTTP server only starts when this file is the
 // program that was run (node src/server.js), not when a test imports it.
-export { allTasks, convView, describeChange, line, resolveId, summaryText, waitFor };
+export { allTasks, convView, describeChange, line, resolveId, stateData, stateFor, stateText, summaryText, waitFor };
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();

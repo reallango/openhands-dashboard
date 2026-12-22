@@ -100,7 +100,7 @@ export const q = {
   maxIterError: db.prepare("SELECT title, body FROM events WHERE conv_id = ? AND is_error = 1 AND body LIKE '%maximum iterations limit%' ORDER BY seq DESC LIMIT 1"),
   lastAgentMessage: db.prepare("SELECT body, ts FROM events WHERE conv_id = ? AND kind = 'MessageEvent' AND source = 'agent' ORDER BY seq DESC LIMIT 1"),
   lastError: db.prepare('SELECT title, body, ts FROM events WHERE conv_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 1'),
-  lastStatusChange: db.prepare("SELECT at, old, new FROM changes WHERE task_id = ? AND what = 'status' ORDER BY seq DESC LIMIT 1"),
+  lastChange: db.prepare('SELECT at, old, new FROM changes WHERE task_id = ? AND what = ? ORDER BY seq DESC LIMIT 1'),
   eventsTail: db.prepare('SELECT * FROM (SELECT seq, ev_id, ts, kind, source, tool, title, body, is_error FROM events WHERE conv_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq'),
   eventCount: db.prepare('SELECT COUNT(*) AS n, MAX(ts) AS last FROM events WHERE conv_id = ?'),
   lastEvent: db.prepare("SELECT title, tool, ts FROM events WHERE conv_id = ? AND kind IN ('ActionEvent', 'MessageEvent') ORDER BY seq DESC LIMIT 1"),
