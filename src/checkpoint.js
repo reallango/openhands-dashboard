@@ -63,13 +63,16 @@ export function repoPathFor(conv) {
 
 // A POSIX shell script that snapshots the work tree into a wip/ branch and pushes it. It reads the repository only:
 // the temp index, commit-tree and the push are the only writes, and the push target is the validated wip/ branch.
-export function checkpointScript({ branch, reason, convId, repoPath, maxFileMb } = {}) {
+export function checkpointScript({ branch, reason, convId, repoPath, maxFileMb, ignore } = {}) {
   const b = validCheckpointBranch(branch);
   const conv = String(convId ?? '');
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(conv)) throw badRequest('conversation id is not valid');
   const path = String(repoPath ?? '');
   if (!path || /[\n\r\0]/.test(path)) throw badRequest('repository path is not valid');
   const maxK = Math.max(1, Math.round((Number(maxFileMb) > 0 ? Number(maxFileMb) : config.checkpointMaxFileMb) * 1024));
+  const extra = (Array.isArray(ignore) ? ignore : []).map(String)
+    .filter(p => p && !/^\//.test(p) && !/\.\./.test(p) && !/[\n\r\0]/.test(p))
+    .slice(0, 50).map(p => shq(p));
   return `set -u
 BRANCH=${shq(b)}
 CONV=${shq(conv.slice(0, 8))}
@@ -85,6 +88,9 @@ rm -f "$tmp"
 [ -f "$real_index" ] && cp "$real_index" "$tmp"
 skipped=""
 set --
+for p in ${extra.length ? extra.join(' ') : "''"}; do
+  [ -n "$p" ] && set -- "$@" ":(exclude,literal)$p"
+done
 big=$(find . -path ./.git -prune -o -type f -size +"\${MAXK}k" -print 2>/dev/null | head -n 200)
 if [ -n "$big" ]; then
   while IFS= read -r f; do
@@ -213,9 +219,12 @@ export function resolveCheckpointSettings(input) {
   if (input != null && (typeof input !== 'object' || Array.isArray(input))) throw badRequest('checkpoint must be an object');
   const every = Number(i.every_n_iterations);
   const pct = Number(i.on_budget_pct);
+  const envBranch = (() => {
+    try { return config.checkpointBranch ? validCheckpointBranch(config.checkpointBranch) : ''; } catch { return ''; }
+  })();
   return {
     enabled: i.enabled != null ? !!i.enabled : config.checkpoints,
-    branch: i.branch ? validCheckpointBranch(i.branch) : '',
+    branch: i.branch ? validCheckpointBranch(i.branch) : envBranch,
     every_n_iterations: Number.isFinite(every) && every > 0 ? Math.round(every) : config.checkpointEvery,
     on_error: i.on_error != null ? !!i.on_error : true,
     on_budget_pct: Number.isFinite(pct) && pct > 0 && pct <= 100 ? Math.round(pct) : config.checkpointAtPct,
@@ -284,7 +293,9 @@ async function doCheckpoint(convId, { reason = 'manual', resume = false, branch,
     }
   }
   const b = checkpointBranch(id, branch);
-  const script = checkpointScript({ branch: b, reason, convId: id, repoPath: repoPath || repoPathFor(conv) });
+  const script = checkpointScript({
+    branch: b, reason, convId: id, repoPath: repoPath || repoPathFor(conv), ignore: config.checkpointIgnore,
+  });
   let out;
   try {
     out = await oh.bash(conv, script, { timeoutSec: 120 });
@@ -342,7 +353,7 @@ export async function gitStateFor(convId, { live = true } = {}) {
     return { available: false, reason: `sandbox is ${conv.sandbox_status}`, last_known: lastKnown };
   }
   try {
-    const out = await oh.bash(conv, gitStatusScript({ repoPath: repoPathFor(conv) }), { timeoutSec: 60 });
+    const out = await oh.bash(conv, gitStatusScript({ repoPath: repoPathFor(conv) }), { timeoutSec: config.gitProbeTimeoutSec });
     const exit = out?.exit_code;
     if (typeof exit === 'number' && exit !== 0) {
       return { available: false, reason: redact(`git probe exited ${exit}${out?.stderr ? `: ${out.stderr}` : ''}`, [conv.session_api_key]), last_known: lastKnown };

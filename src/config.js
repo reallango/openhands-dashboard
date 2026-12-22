@@ -43,6 +43,9 @@ export const config = {
     : Math.max(0, Number(process.env.CHECKPOINT_MIN_INTERVAL_SEC) || 0),
   checkpointMaxFileMb: num('CHECKPOINT_MAX_FILE_MB', 25),
   checkpointRepoPath: (process.env.CHECKPOINT_REPO_PATH || '').trim(),
+  checkpointBranch: (process.env.CHECKPOINT_BRANCH || '').trim(),
+  checkpointIgnore: (process.env.CHECKPOINT_IGNORE || '').split(',').map(s => s.trim()).filter(Boolean),
+  gitProbeTimeoutSec: num('GIT_PROBE_TIMEOUT_SEC', 60),
 };
 
 export function checkConfig() {

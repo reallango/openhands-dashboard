@@ -169,3 +169,15 @@ test('redact removes credentials from command output', () => {
   assert.ok(out.includes('https://***:***@github.com/x'));
   assert.equal(redact('x'.repeat(2000)).length, 1501);
 });
+
+test('ignored paths are left out of the checkpoint', () => {
+  const { repo, origin } = makeRepo();
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.writeFileSync(path.join(repo, 'node_modules', 'x.js'), 'x\n');
+  const r = run(checkpointScript({ branch: 'wip/ign', reason: 'manual', convId: 'ign00001', repoPath: repo, ignore: ['node_modules'] }));
+  assert.equal(r.status, 0, r.stderr);
+  const tree = git(['--git-dir', origin, 'ls-tree', '-r', '--name-only', 'wip/ign']).trim().split('\n');
+  assert.ok(!tree.some(f => f.startsWith('node_modules/')), `tree was ${tree}`);
+  assert.ok(tree.includes('c.txt'));
+  assert.ok(fs.existsSync(path.join(repo, 'node_modules', 'x.js')), 'the ignored file is still in the work tree');
+});
