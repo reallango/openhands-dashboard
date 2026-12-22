@@ -191,3 +191,16 @@ test('checkpoint_now and cancel_task pass their flags and return text or json', 
   const missing = await call(mcp, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cancel_task', arguments: {} } });
   assert.equal(missing.result.content[0].text, 'id is required');
 });
+
+test('get_state asks for the live git probe unless live is false', async () => {
+  const seen = [];
+  const { ops } = fakeOps({
+    state: async (id, o) => { seen.push([id, o]); return { json: { conversation_id: id }, text: `block ${id}` }; },
+  });
+  const mcp = createMcp(ops);
+  const t = await call(mcp, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_state', arguments: { id: 'c1' } } });
+  assert.equal(t.result.content[0].text, 'block c1');
+  const off = await call(mcp, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_state', arguments: { id: 'c1', live: false } } });
+  assert.equal(off.result.content[0].text, 'block c1');
+  assert.deepEqual(seen, [['c1', { live: true }], ['c1', { live: false }]]);
+});

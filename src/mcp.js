@@ -87,11 +87,12 @@ export const TOOLS = [
   {
     name: 'get_state',
     title: 'Get the state of one conversation',
-    description: 'Everything about one conversation in one call: conversation_id, start_task_id, title, status and status_since, execution and sandbox status, repo, base_branch, PRs, cost, model, timestamps, the iteration budget of the current run, the full text of the latest agent message, and the latest error. format json returns the same object as JSON. checkpoints and git are placeholders that a later version fills in.',
+    description: 'Everything about one conversation in one call: conversation_id, start_task_id, title, status and status_since, execution and sandbox status, repo, base_branch, PRs, cost, model, timestamps, the iteration budget of the current run, the full text of the latest agent message, and the latest error, the last 10 checkpoints and the git state of the sandbox (branch, HEAD, uncommitted files, remote tip, unpushed commits). live=false skips the sandbox probe. format json returns the same object as JSON.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Conversation id, start-task id, or an 8+ character prefix.' },
+        live: { type: 'boolean', description: 'Ask the sandbox for its git state now (default true). false only reports the stored checkpoints.' },
         format: { type: 'string', enum: ['text', 'json'], description: 'text (default) for a readable block, json for the object.' },
       },
       required: ['id'],
@@ -228,7 +229,7 @@ export function createMcp(ops) {
         return (await ops.steps(String(args.id), { since: args.since, limit: args.limit ?? 50, full: !!args.full })).text;
       case 'get_state': {
         if (!args.id) throw Object.assign(new Error('id is required'), { status: 400 });
-        const r = await ops.state(String(args.id));
+        const r = await ops.state(String(args.id), { live: args.live !== false });
         return args.format === 'json' ? JSON.stringify(r.json, null, 2) : r.text;
       }
       case 'checkpoint_now': {

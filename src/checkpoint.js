@@ -343,8 +343,13 @@ export async function gitStateFor(convId, { live = true } = {}) {
   }
   try {
     const out = await oh.bash(conv, gitStatusScript({ repoPath: repoPathFor(conv) }), { timeoutSec: 60 });
+    const exit = out?.exit_code;
+    if (typeof exit === 'number' && exit !== 0) {
+      return { available: false, reason: redact(`git probe exited ${exit}${out?.stderr ? `: ${out.stderr}` : ''}`, [conv.session_api_key]), last_known: lastKnown };
+    }
     const g = parseGitMarkers(`${out?.stdout ?? ''}\n${out?.stderr ?? ''}`);
     if (g.error) return { available: false, reason: g.error, last_known: lastKnown };
+    if (!g.branch && !g.head_sha) return { available: false, reason: 'the sandbox returned no git information', last_known: lastKnown };
     return { available: true, ...g };
   } catch (e) {
     return { available: false, reason: redact(e.message, [conv.session_api_key]), last_known: lastKnown };

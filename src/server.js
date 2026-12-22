@@ -9,7 +9,7 @@ import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
 import { iterationLimitHit, iterationsFor } from './budget.js';
 import {
-  checkpointText, redact, resolveCheckpointSettings, runCheckpoint, withTimeout,
+  checkpointText, gitStateFor, redact, resolveCheckpointSettings, runCheckpoint, withTimeout,
 } from './checkpoint.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
 import { ACTIVE, bus, health, noteMessageSent, recordChange, startPoller, syncEvents, trackStartTask } from './poller.js';
@@ -387,7 +387,19 @@ function waitFor({ ids = [], timeoutSec = 600, since, events } = {}, signal) {
 // ---------- get_state ----------
 // Everything known about one conversation in one call: ids, status and when it changed, the run's iteration budget,
 // the latest agent message and error. checkpoints and git are placeholders that part 2 fills in.
-function stateFor(rawId) {
+function checkpointsFor(id, limit = 10) {
+  return q.checkpointsFor.all(id, limit).map(r => ({
+    at: r.at ? new Date(r.at).toISOString() : null,
+    reason: r.reason,
+    branch: r.branch,
+    sha: r.sha,
+    ok: !!r.ok,
+    files: r.files,
+    detail: r.detail,
+  }));
+}
+
+async function stateFor(rawId, { live = true } = {}) {
   const ref = resolveId(rawId);
   const convId = ref?.convId || (ref?.taskId && q.getTask.get(ref.taskId)?.conversation_id);
   const c = convId && q.getConv.get(convId);
@@ -395,6 +407,7 @@ function stateFor(rawId) {
   const v = convView(c);
   const msg = q.lastAgentMessage.get(c.id);
   const err = q.lastError.get(c.id);
+  const git = await gitStateFor(c.id, { live });
   return {
     conversation_id: c.id,
     start_task_id: c.start_task_id ?? ref.taskId ?? null,
@@ -414,9 +427,8 @@ function stateFor(rawId) {
     iterations: v.iterations,
     last_agent_message: msg?.body ?? null,
     last_error: err ? { title: err.title, body: err.body } : null,
-    // PART 2 PLACEHOLDER: checkpoint commits and the sandbox's git state are not implemented in part 1.
-    checkpoints: [],
-    git: { available: false, reason: 'not implemented in part 1' },
+    checkpoints: checkpointsFor(c.id),
+    git,
   };
 }
 
@@ -438,13 +450,28 @@ function stateText(s) {
   else lines.push('last_error: none');
   if (s.last_agent_message) lines.push(`last_agent_message:\n${s.last_agent_message.replace(/\n/g, '\n  ')}`);
   else lines.push('last_agent_message: none');
-  lines.push('checkpoints: none yet (part 2 adds them)');
-  lines.push(`git: not available (${s.git.reason})`);
+  if (s.checkpoints.length) {
+    const rows = s.checkpoints.map(c => `  ${c.at} ${c.branch ?? '?'}@${String(c.sha ?? '').slice(0, 7)} ${c.reason} `
+      + `${c.ok ? 'ok' : 'failed'}${c.files ? ` ${c.files} files` : ''}${c.detail ? ` (${String(c.detail).split('\n')[0].slice(0, 120)})` : ''}`);
+    lines.push(`checkpoints (${s.checkpoints.length}, newest first):\n${rows.join('\n')}`);
+  } else lines.push('checkpoints: none yet');
+  lines.push(gitText(s.git));
   return lines.join('\n');
 }
 
-function stateData(rawId) {
-  const json = stateFor(rawId);
+function gitText(g) {
+  const known = g.last_known
+    ? `; last checkpoint ${g.last_known.branch}@${String(g.last_known.sha ?? '').slice(0, 7)} at ${g.last_known.at}` : '';
+  if (!g.available) return `git: not available (${g.reason})${known}`;
+  const files = g.uncommitted_count
+    ? `; ${g.uncommitted_count} uncommitted: ${g.uncommitted_files.slice(0, 5).join(', ')}${g.uncommitted_count > 5 ? ', …' : ''}`
+    : '; no uncommitted changes';
+  return `git: branch ${g.branch ?? '?'}, HEAD ${String(g.head_sha ?? '-').slice(0, 7)}${files}; `
+    + `remote ${g.remote_sha ? String(g.remote_sha).slice(0, 7) : 'none'}, unpushed ${g.unpushed_commits}`;
+}
+
+async function stateData(rawId, { live = true } = {}) {
+  const json = await stateFor(rawId, { live });
   return { json, text: stateText(json) };
 }
 
@@ -771,7 +798,8 @@ async function handle(req, res) {
   if (method === 'GET' && p === '/api/summary') return summary(req, res, url);
   if (method === 'GET' && p === '/api/state') {
     try {
-      const r = stateData(url.searchParams.get('id'));
+      const live = !['0', 'false', 'no'].includes(String(url.searchParams.get('live') ?? '').toLowerCase());
+      const r = await stateData(url.searchParams.get('id'), { live });
       return wantsJson(url) ? send(res, 200, r.json) : text(res, 200, r.text);
     } catch (e) { return sendErr(res, e); }
   }

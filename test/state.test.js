@@ -30,8 +30,8 @@ event('ActionEvent', '$ ls', { source: 'agent', stepKey: 'resp-1' });
 event('MessageEvent', 'Agent message', { source: 'agent', body: longMessage });
 event('ConversationErrorEvent', 'ConversationError MaxIterationsReached', { body: 'Agent reached maximum iterations limit (500).', isError: 1 });
 
-test('get_state returns every documented field with absolute timestamps', () => {
-  const s = stateFor(ID);
+test('get_state returns every documented field with absolute timestamps', async () => {
+  const s = await stateFor(ID, { live: false });
   assert.equal(s.conversation_id, ID);
   assert.equal(s.start_task_id, TASK);
   assert.equal(s.title, 'Widgets: looks');
@@ -52,31 +52,30 @@ test('get_state returns every documented field with absolute timestamps', () => 
   assert.equal(s.iterations.scope, 'run');
   assert.equal(s.last_agent_message, longMessage, 'the full text, not a shortened one');
   assert.deepEqual(s.last_error, { title: 'ConversationError MaxIterationsReached', body: 'Agent reached maximum iterations limit (500).' });
-  // Part 2 fills these in.
   assert.deepEqual(s.checkpoints, []);
-  assert.deepEqual(s.git, { available: false, reason: 'not implemented in part 1' });
+  assert.deepEqual(s.git, { available: false, reason: 'live disabled', last_known: null });
 });
 
-test('the text form is a readable block and the json form is the same object', () => {
-  const { json, text } = stateData(ID);
+test('the text form is a readable block and the json form is the same object', async () => {
+  const { json, text } = await stateData(ID, { live: false });
   assert.deepEqual(JSON.parse(JSON.stringify(json)), json);
   assert.equal(text, stateText(json));
   for (const line of ['conversation_id: ', 'start_task_id: ', 'title: Widgets: looks', 'status: error since ',
     'repo: reallango/Bosun; base_branch: dev', 'prs: #47 https://github.com/reallango/Bosun/pull/47',
     'iterations: 2/500 of this run (498 left, 0%)', 'last_error: ConversationError MaxIterationsReached',
-    'checkpoints: none yet (part 2 adds them)', 'git: not available (not implemented in part 1)']) {
+    'checkpoints: none yet', 'git: not available (live disabled)']) {
     assert.ok(text.includes(line), `text includes "${line}"\n${text}`);
   }
   assert.ok(text.includes('x'.repeat(3000)), 'the agent message is not shortened');
 });
 
-test('a start-task id and an 8+ character prefix resolve to the same conversation', () => {
-  assert.equal(stateFor(TASK).conversation_id, ID);
-  assert.equal(stateFor(ID.slice(0, 8)).conversation_id, ID);
-  assert.equal(stateFor(TASK.slice(0, 8)).conversation_id, ID);
+test('a start-task id and an 8+ character prefix resolve to the same conversation', async () => {
+  assert.equal((await stateFor(TASK, { live: false })).conversation_id, ID);
+  assert.equal((await stateFor(ID.slice(0, 8), { live: false })).conversation_id, ID);
+  assert.equal((await stateFor(TASK.slice(0, 8), { live: false })).conversation_id, ID);
 });
 
-test('an unknown id is a 404', () => {
-  assert.throws(() => stateFor('nope'), e => e.status === 404 && e.message === 'Unknown conversation');
-  assert.throws(() => stateFor(''), e => e.status === 404);
+test('an unknown id is a 404', async () => {
+  await assert.rejects(() => stateFor('nope', { live: false }), e => e.status === 404 && e.message === 'Unknown conversation');
+  await assert.rejects(() => stateFor('', { live: false }), e => e.status === 404);
 });
