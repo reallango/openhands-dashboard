@@ -8,6 +8,7 @@ import { q } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
 import { iterationLimitHit, iterationsFor } from './budget.js';
+import { resolveCheckpointSettings } from './checkpoint.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
 import { ACTIVE, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
@@ -473,6 +474,8 @@ async function startTask(body = {}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new UserError('repo must look like owner/name');
   if (!/^[\w./-]{1,200}$/.test(branch)) throw new UserError('branch is not valid');
   if (!brief || brief.length > 200_000) throw new UserError('brief is required (max 200000 characters)');
+  let checkpoint;
+  try { checkpoint = resolveCheckpointSettings(body.checkpoint); } catch (e) { throw new UserError(e.message, e.status || 400); }
   if (maxBudgetUsd != null && !(Number.isFinite(Number(maxBudgetUsd)) && Number(maxBudgetUsd) > 0)) {
     throw new UserError('max_budget_usd must be a positive number of US dollars');
   }
@@ -486,9 +489,12 @@ async function startTask(body = {}) {
   catch (e) { throw new UserError(e.message, 502); }
   if (!task?.id) throw new UserError('OpenHands did not return a start task', 502);
   trackStartTask(task, { repo, branch, title });
+  // Automatic checkpoints are for conversations started here: the settings live against the start task id until the
+  // poller learns the conversation id and binds them.
+  q.setSettings.run(task.id, task.id, JSON.stringify(checkpoint));
   // As of the last account check, so this new sandbox is not counted yet.
   return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch,
-    max_budget_usd: maxBudgetUsd != null ? Number(maxBudgetUsd) : null, sandboxes_left: quota ? quota.remaining : null };
+    max_budget_usd: maxBudgetUsd != null ? Number(maxBudgetUsd) : null, checkpoint, sandboxes_left: quota ? quota.remaining : null };
 }
 
 async function sendMessage(rawId, text) {
@@ -711,5 +717,5 @@ function main() {
 
 // The formatting and waiting helpers are exported for the tests; the HTTP server only starts when this file is the
 // program that was run (node src/server.js), not when a test imports it.
-export { allTasks, convView, describeChange, line, resolveId, stateData, stateFor, stateText, summaryText, waitFor };
+export { allTasks, convView, describeChange, line, resolveId, startTask, stateData, stateFor, stateText, summaryText, waitFor };
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();

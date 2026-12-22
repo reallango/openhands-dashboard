@@ -234,10 +234,10 @@ export function bindCheckpointSettings(startTaskId, convId) {
 
 // A pure decision: which checkpoint reason (if any) this poll should act on.
 export function shouldCheckpoint({ settings, iterations, lastCheckpointIteration = 0, firedBudgetCheckpointRun = null,
-  statusChange = null, now = Date.now(), lastAt = null } = {}) {
+  statusChange = null, now = Date.now(), lastAt = null, minIntervalSec = config.checkpointMinIntervalSec } = {}) {
   if (!settings || !settings.enabled) return null;
   // The interval keeps an automatic checkpoint from running more than once per CHECKPOINT_MIN_INTERVAL_SEC.
-  if (lastAt && now - lastAt < config.checkpointMinIntervalSec * 1000) return null;
+  if (lastAt && now - lastAt < minIntervalSec * 1000) return null;
   if (settings.on_error && statusChange && ['error', 'stuck', 'stalled'].includes(statusChange.to)) return 'error';
   if (settings.on_budget_pct && iterations && iterations.pct >= settings.on_budget_pct
     && firedBudgetCheckpointRun !== iterations.run_started_seq) return 'budget';

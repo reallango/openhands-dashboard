@@ -38,7 +38,9 @@ export const config = {
   checkpoints: /^(1|true|yes|on)$/i.test(process.env.CHECKPOINTS || 'on'),
   checkpointEvery: num('CHECKPOINT_EVERY', 50),
   checkpointAtPct: num('CHECKPOINT_AT_PCT', 80),
-  checkpointMinIntervalSec: num('CHECKPOINT_MIN_INTERVAL_SEC', 120),
+  // 0 is meaningful here (no minimum), so it is not treated as "unset" like num() does.
+  checkpointMinIntervalSec: process.env.CHECKPOINT_MIN_INTERVAL_SEC == null ? 120
+    : Math.max(0, Number(process.env.CHECKPOINT_MIN_INTERVAL_SEC) || 0),
   checkpointMaxFileMb: num('CHECKPOINT_MAX_FILE_MB', 25),
   checkpointRepoPath: (process.env.CHECKPOINT_REPO_PATH || '').trim(),
 };
