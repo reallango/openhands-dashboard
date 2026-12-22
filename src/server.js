@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { config, checkConfig } from './config.js';
 import { q } from './db.js';
 import { oh } from './openhands.js';
@@ -15,14 +15,16 @@ import {
   parseCookies, safeEqual, sessionCookie, validHashFormat, verifyPassword,
 } from './auth.js';
 
-const missing = checkConfig();
-if (missing.length) {
-  console.error(`Missing or invalid configuration:\n  - ${missing.join('\n  - ')}\nSee .env.example and the README.`);
-  process.exit(1);
-}
-if (!validHashFormat(config.adminPasswordHash)) {
-  console.error('ADMIN_PASSWORD_HASH is not in the expected format (scrypt:N:r:p:salt:hash). Create one with: node scripts/hash-password.js');
-  process.exit(1);
+function checkStartup() {
+  const missing = checkConfig();
+  if (missing.length) {
+    console.error(`Missing or invalid configuration:\n  - ${missing.join('\n  - ')}\nSee .env.example and the README.`);
+    process.exit(1);
+  }
+  if (!validHashFormat(config.adminPasswordHash)) {
+    console.error('ADMIN_PASSWORD_HASH is not in the expected format (scrypt:N:r:p:salt:hash). Create one with: node scripts/hash-password.js');
+    process.exit(1);
+  }
 }
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -150,13 +152,40 @@ function allTasks() {
   return [...pending, ...convs].sort((a, b) => (ms(b.last_activity) || 0) - (ms(a.last_activity) || 0));
 }
 
-function line(v) {
+// From this share of the run's iterations on, a line says so. Same default as BUDGET_WARN_PCT's first level.
+const warnFrom = () => (config.budgetWarnPct.length ? Math.min(...config.budgetWarnPct) : 70);
+
+// The age is the time since the last activity; for a task that is still going, the start time is shown too.
+function ageText(v) {
+  if (ACTIVE.has(v.status)) return `(started ${ago(v.created_at)} ago, last activity ${ago(v.last_activity)} ago)`;
+  return `${ago(v.last_activity)} ago`;
+}
+
+// used/max of the current run, and how close that is to the cap. Only meaningful while the run is going or failed.
+function iterationSuffix(v) {
+  const it = v.iterations;
+  if (!it || !(ACTIVE.has(v.status) || v.status === 'error')) return '';
+  const from = warnFrom();
+  const warn = it.pct >= from ? ` !! ${it.pct}% of this run's iterations used` : '';
+  const hit = v.status === 'error' && v.iteration_limit_hit
+    ? ' | hit the iteration limit of this run; send_message starts a new run (counter restarts, context is kept)' : '';
+  return ` it ${it.used}/${it.max}${warn}${hit}`;
+}
+
+function line(v, { step = true } = {}) {
   const pr = v.prs?.length ? ` PR#${v.prs.join(',#')}` : '';
   const where = v.repo ? ` ${v.repo}@${v.branch || '?'}` : '';
   const start = v.status === 'setting up' && v.start_status && v.start_status !== 'READY' ? ` (${v.start_status})` : '';
-  const last = v.last_step && ACTIVE.has(v.status) ? ` | ${v.last_step.slice(0, 90)}` : '';
+  // A conversation started by a start task carries both ids: the start task id is what /api/start returned.
+  const startRef = v.start_task_id ? ` (start ${String(v.start_task_id).slice(0, 8)})` : '';
+  const last = step && v.last_step && ACTIVE.has(v.status) ? ` | last step: ${v.last_step.slice(0, 90)}` : '';
   const err = v.detail && v.status === 'error' ? ` | ${String(v.detail).slice(0, 120)}` : '';
-  return `${v.id} ${v.status}${start} ${ago(v.last_activity)}${where}${pr} "${String(v.title).slice(0, 70)}"${last}${err}`;
+  return `${v.id}${startRef} ${v.status}${start} ${ageText(v)}${where}${pr}${iterationSuffix(v)} "${String(v.title).slice(0, 70)}"${last}${err}`;
+}
+
+// Both ids in full, for the replies that must not leave the caller guessing which id to use next.
+function idsLine(v) {
+  return `ids: conversation_id=${v.id}${v.start_task_id ? ` start_task_id=${v.start_task_id}` : ''}`;
 }
 
 // ---------- lookups for /api/wait ----------
@@ -244,7 +273,10 @@ function waitFor({ ids = [], timeoutSec = 600, since } = {}, signal) {
     const views = refs.map(viewFor);
     const head = reason === 'timeout' ? 'timeout (no change)' : reason === 'aborted' ? 'aborted'
       : changes.length ? changes.map(c => `changed: ${describeChange(c)}`).join('\n') : `already ${reason}`;
-    return { reason, cursor, changes: changes.map(describeChange), tasks: views, text: `${head}\ncursor=${cursor}${views.length ? `\n${views.map(line).join('\n')}` : ''}` };
+    // The task lines show the start task id shortened; the ids line under them gives both in full, so a caller can
+    // keep waiting with whichever id it has.
+    const body = [head, `cursor=${cursor}`, ...views.map(v => line(v)), ...views.map(idsLine)];
+    return { reason, cursor, changes: changes.map(describeChange), tasks: views, text: body.join('\n') };
   };
 
   // Without `since`, a task that is already in an alert state answers at once, so a wait never hangs on a finished task.
@@ -508,15 +540,23 @@ async function handle(req, res) {
   fail(res, 404, 'Not found');
 }
 
-const server = http.createServer((req, res) => {
-  handle(req, res).catch(e => {
-    console.error(`[http] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);
-    if (!res.headersSent) fail(res, 500, 'Internal error');
+function main() {
+  checkStartup();
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(e => {
+      console.error(`[http] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);
+      if (!res.headersSent) fail(res, 500, 'Internal error');
+    });
   });
-});
-server.requestTimeout = 60_000; // receiving the request; long-poll responses are not limited by this
-server.listen(config.port, () => {
-  console.log(`OpenHands dashboard listening on port ${config.port} (data in ${config.dataDir})`);
-  startPoller();
-});
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
+  server.requestTimeout = 60_000; // receiving the request; long-poll responses are not limited by this
+  server.listen(config.port, () => {
+    console.log(`OpenHands dashboard listening on port ${config.port} (data in ${config.dataDir})`);
+    startPoller();
+  });
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
+}
+
+// The formatting and waiting helpers are exported for the tests; the HTTP server only starts when this file is the
+// program that was run (node src/server.js), not when a test imports it.
+export { allTasks, convView, describeChange, line, resolveId, summaryText, waitFor };
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();
