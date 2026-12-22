@@ -181,3 +181,15 @@ test('ignored paths are left out of the checkpoint', () => {
   assert.ok(tree.includes('c.txt'));
   assert.ok(fs.existsSync(path.join(repo, 'node_modules', 'x.js')), 'the ignored file is still in the work tree');
 });
+
+test('a clean work tree with no wip branch yet pushes nothing', () => {
+  const { repo, origin } = makeRepo();
+  git(['add', '-A'], repo);
+  git(['commit', '-qm', 'everything'], repo);
+  const r = run(checkpointScript({ branch: 'wip/clean001', reason: 'every_n', convId: 'clean001', repoPath: repo }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^CHECKPOINT_UNCHANGED=1$/m);
+  assert.match(r.stdout, /^CHECKPOINT_FILES=0$/m);
+  assert.equal(spawnSync('git', ['--git-dir', origin, 'rev-parse', '--verify', 'wip/clean001'], { encoding: 'utf8' }).status, 128,
+    'the branch was not created');
+});

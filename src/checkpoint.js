@@ -119,10 +119,17 @@ fi
 [ -n "$sha" ] || { echo "CHECKPOINT_ERROR=git commit-tree failed"; exit 3; }
 echo "CHECKPOINT_SHA=$sha"
 same=""
+have_ref=""
 for ref in "refs/remotes/origin/$BRANCH" "refs/heads/$BRANCH"; do
   t=$(git rev-parse -q --verify "$ref^{tree}" 2>/dev/null || true)
+  [ -n "$t" ] && have_ref=1
   if [ -n "$t" ] && [ "$t" = "$tree" ]; then same=1; fi
 done
+# No wip branch yet and the work tree matches HEAD: nothing to push.
+if [ -z "$have_ref" ] && [ -n "$head_sha" ]; then
+  ht=$(git rev-parse -q --verify "$head_sha^{tree}" 2>/dev/null || true)
+  if [ -n "$ht" ] && [ "$ht" = "$tree" ]; then same=1; fi
+fi
 if [ -n "$same" ]; then
   echo "CHECKPOINT_FILES=0"
   echo "CHECKPOINT_SKIPPED_BIG=$skipped"
