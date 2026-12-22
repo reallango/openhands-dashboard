@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ohd-budget-'));
 process.env.OPENHANDS_API_BASE = 'https://api.example.test/api/v1';
@@ -86,7 +89,41 @@ test('iterationsFor defaults to MAX_ITERATIONS and works for an empty conversati
     { used: 0, max: 500, left: 500, pct: 0, scope: 'run', run_started_seq: 0 });
 });
 
-test('the new columns exist, also on a database made by an older release', () => {
+test('an older database is migrated in place and keeps its rows', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ohd-old-'));
+  const old = new DatabaseSync(path.join(dir, 'dashboard.db'));
+  // The schema as it was before this change: no events.step_key, no conversations.budget_warned.
+  old.exec(`
+    CREATE TABLE conversations (id TEXT PRIMARY KEY, start_task_id TEXT, title TEXT, repo TEXT, branch TEXT,
+      sandbox_status TEXT, execution_status TEXT, status TEXT, pr_numbers TEXT NOT NULL DEFAULT '[]', cost REAL,
+      model TEXT, ui_url TEXT, created_at TEXT, updated_at TEXT, last_event_at TEXT,
+      event_count INTEGER NOT NULL DEFAULT 0, events_cursor TEXT, events_done INTEGER NOT NULL DEFAULT 0, last_polled INTEGER);
+    CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT NOT NULL, ev_id TEXT NOT NULL, ts TEXT,
+      kind TEXT, source TEXT, tool TEXT, title TEXT, body TEXT, is_error INTEGER NOT NULL DEFAULT 0, UNIQUE (conv_id, ev_id));
+    INSERT INTO conversations (id, status) VALUES ('old-conv', 'finished');
+    INSERT INTO events (conv_id, ev_id, kind, title) VALUES ('old-conv', 'e1', 'ActionEvent', '$ ls');
+  `);
+  old.close();
+
+  const script = `
+    const { db } = await import(process.env.DB_MODULE);
+    const cols = t => db.prepare('PRAGMA table_info(' + t + ')').all().map(c => c.name);
+    console.log(JSON.stringify({ events: cols('events'), conversations: cols('conversations'),
+      row: db.prepare('SELECT title FROM events WHERE ev_id = ?').get('e1'),
+      conv: db.prepare('SELECT status FROM conversations WHERE id = ?').get('old-conv') }));
+  `;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, DATA_DIR: dir, DB_MODULE: pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'db.js')).href },
+    encoding: 'utf8',
+  });
+  const migrated = JSON.parse(out);
+  assert.ok(migrated.events.includes('step_key'));
+  assert.ok(migrated.conversations.includes('budget_warned'));
+  assert.deepEqual(migrated.row, { title: '$ ls' });
+  assert.deepEqual(migrated.conv, { status: 'finished' });
+});
+
+test('the new columns exist on a fresh database', () => {
   const cols = t => db.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name);
   assert.ok(cols('events').includes('step_key'));
   assert.ok(cols('conversations').includes('budget_warned'));

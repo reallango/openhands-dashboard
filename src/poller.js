@@ -13,7 +13,6 @@ export const bus = new EventEmitter();
 bus.setMaxListeners(1000);
 
 export const ACTIVE = new Set(['setting up', 'running', 'waiting', 'stalled']);
-export const ALERT = new Set(['finished', 'error', 'stuck', 'waiting', 'stalled']);
 const TERMINAL = new Set(['finished', 'error', 'stuck']);
 
 export const health = { lastOk: null, lastError: null, lastErrorAt: null, polls: 0 };

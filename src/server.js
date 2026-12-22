@@ -9,7 +9,7 @@ import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
 import { iterationLimitHit, iterationsFor } from './budget.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
-import { ACTIVE, ALERT, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
+import { ACTIVE, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
   COOKIE, createSession, destroySession, getSession, loginBlockedFor, noteLoginFailure, noteLoginSuccess,
   parseCookies, safeEqual, sessionCookie, validHashFormat, verifyPassword,
@@ -328,7 +328,7 @@ function waitJson(reason, cursor, changes, views) {
 }
 
 // Resolves when one of the tasks reaches one of the requested kinds of change (or on timeout / abort).
-function waitFor({ ids = [], timeoutSec = 600, since, events, format = 'text' } = {}, signal) {
+function waitFor({ ids = [], timeoutSec = 600, since, events } = {}, signal) {
   const refs = ids.map(resolveId);
   const kinds = parseEventKinds(events);
   const seconds = Math.min(Math.max(Number(timeoutSec) || 600, 1), 1800);
