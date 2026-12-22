@@ -35,6 +35,12 @@ export const config = {
   budgetWarnPct: (process.env.BUDGET_WARN_PCT || '70,90').split(',').map(v => Number(v.trim())).filter(v => Number.isFinite(v) && v > 0 && v <= 100),
   defaultRepo: process.env.DEFAULT_REPO || '',
   defaultBranch: process.env.DEFAULT_BRANCH || 'main',
+  checkpoints: /^(1|true|yes|on)$/i.test(process.env.CHECKPOINTS || 'on'),
+  checkpointEvery: num('CHECKPOINT_EVERY', 50),
+  checkpointAtPct: num('CHECKPOINT_AT_PCT', 80),
+  checkpointMinIntervalSec: num('CHECKPOINT_MIN_INTERVAL_SEC', 120),
+  checkpointMaxFileMb: num('CHECKPOINT_MAX_FILE_MB', 25),
+  checkpointRepoPath: (process.env.CHECKPOINT_REPO_PATH || '').trim(),
 };
 
 export function checkConfig() {

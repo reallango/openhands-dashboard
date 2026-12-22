@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS conversations (
   events_cursor TEXT,
   events_done INTEGER NOT NULL DEFAULT 0,
   last_polled INTEGER,
-  budget_warned TEXT
+  budget_warned TEXT,
+  cancelled_at INTEGER,
+  last_ckpt_iter INTEGER,
+  last_ckpt_run INTEGER
 );
 CREATE TABLE IF NOT EXISTS start_tasks (
   id TEXT PRIMARY KEY,
@@ -67,6 +70,23 @@ CREATE TABLE IF NOT EXISTS changes (
   new TEXT
 );
 CREATE INDEX IF NOT EXISTS changes_task ON changes (task_id, seq);
+CREATE TABLE IF NOT EXISTS checkpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conv_id TEXT,
+  at INTEGER,
+  reason TEXT,
+  branch TEXT,
+  sha TEXT,
+  ok INTEGER,
+  files INTEGER,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS checkpoints_conv ON checkpoints (conv_id, id);
+CREATE TABLE IF NOT EXISTS conv_settings (
+  conv_id TEXT PRIMARY KEY,
+  start_task_id TEXT,
+  checkpoint TEXT
+);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   csrf TEXT NOT NULL,
@@ -82,6 +102,9 @@ function addColumn(table, column, type) {
 }
 addColumn('events', 'step_key', 'TEXT');
 addColumn('conversations', 'budget_warned', 'TEXT');
+addColumn('conversations', 'cancelled_at', 'INTEGER');
+addColumn('conversations', 'last_ckpt_iter', 'INTEGER');
+addColumn('conversations', 'last_ckpt_run', 'INTEGER');
 
 export const q = {
   getConv: db.prepare('SELECT * FROM conversations WHERE id = ?'),
@@ -101,6 +124,15 @@ export const q = {
   lastAgentMessage: db.prepare("SELECT body, ts FROM events WHERE conv_id = ? AND kind = 'MessageEvent' AND source = 'agent' ORDER BY seq DESC LIMIT 1"),
   lastError: db.prepare('SELECT title, body, ts FROM events WHERE conv_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 1'),
   lastChange: db.prepare('SELECT at, old, new FROM changes WHERE task_id = ? AND what = ? ORDER BY seq DESC LIMIT 1'),
+  addCheckpoint: db.prepare(`INSERT INTO checkpoints (conv_id, at, reason, branch, sha, ok, files, detail)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+  checkpointsFor: db.prepare('SELECT * FROM checkpoints WHERE conv_id = ? ORDER BY id DESC LIMIT ?'),
+  lastCheckpoint: db.prepare('SELECT * FROM checkpoints WHERE conv_id = ? ORDER BY id DESC LIMIT 1'),
+  getSettings: db.prepare('SELECT * FROM conv_settings WHERE conv_id = ?'),
+  settingsByTask: db.prepare('SELECT * FROM conv_settings WHERE start_task_id = ?'),
+  setSettings: db.prepare(`INSERT INTO conv_settings (conv_id, start_task_id, checkpoint) VALUES (?, ?, ?)
+    ON CONFLICT(conv_id) DO UPDATE SET start_task_id = excluded.start_task_id, checkpoint = excluded.checkpoint`),
+  delSettings: db.prepare('DELETE FROM conv_settings WHERE conv_id = ?'),
   eventsTail: db.prepare('SELECT * FROM (SELECT seq, ev_id, ts, kind, source, tool, title, body, is_error FROM events WHERE conv_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq'),
   eventCount: db.prepare('SELECT COUNT(*) AS n, MAX(ts) AS last FROM events WHERE conv_id = ?'),
   lastEvent: db.prepare("SELECT title, tool, ts FROM events WHERE conv_id = ? AND kind IN ('ActionEvent', 'MessageEvent') ORDER BY seq DESC LIMIT 1"),
@@ -116,7 +148,8 @@ export const q = {
 
 // Upsert a conversation from a partial object; only the given columns change.
 const COLS = ['start_task_id', 'title', 'repo', 'branch', 'sandbox_status', 'execution_status', 'status', 'pr_numbers', 'cost', 'model',
-  'ui_url', 'created_at', 'updated_at', 'last_event_at', 'event_count', 'events_cursor', 'events_done', 'last_polled', 'budget_warned'];
+  'ui_url', 'created_at', 'updated_at', 'last_event_at', 'event_count', 'events_cursor', 'events_done', 'last_polled', 'budget_warned',
+  'cancelled_at', 'last_ckpt_iter', 'last_ckpt_run'];
 export function saveConv(id, fields) {
   const keys = Object.keys(fields).filter(k => COLS.includes(k));
   if (!q.getConv.get(id)) db.prepare('INSERT INTO conversations (id) VALUES (?)').run(id);

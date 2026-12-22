@@ -1,16 +1,15 @@
 // Background sync from OpenHands into the local store. Active conversations are polled often, the list
 // less often (and even less when nothing is running). Status changes go to the `changes` table and wake
 // /api/wait listeners through `bus`.
-import { EventEmitter } from 'node:events';
 import { config } from './config.js';
 import { db, q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { summarize } from './summarize.js';
 import { syncAccount } from './account.js';
 import { iterationsFor } from './budget.js';
+import { bus } from './bus.js';
 
-export const bus = new EventEmitter();
-bus.setMaxListeners(1000);
+export { bus };
 
 export const ACTIVE = new Set(['setting up', 'running', 'waiting', 'stalled']);
 const TERMINAL = new Set(['finished', 'error', 'stuck']);
@@ -44,9 +43,10 @@ export function deriveStatus(row) {
   return 'idle';
 }
 
-function record(taskId, what, oldV, newV) {
+export function recordChange(taskId, what, oldV, newV) {
   q.addChange.run(taskId, now(), what, oldV ?? null, newV ?? null);
 }
+const record = recordChange;
 
 // Record the highest BUDGET_WARN_PCT level this run has reached, once per level per run. A later run (the counter
 // restarted at 0) fires the same levels again; conversations.budget_warned remembers "<run_started_seq>:<level>".
