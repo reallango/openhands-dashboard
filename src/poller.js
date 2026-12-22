@@ -129,7 +129,7 @@ export async function syncEvents(id, maxPages = 10) {
       const s = summarize(ev);
       if (ev.timestamp && (!since || ev.timestamp > since)) since = ev.timestamp;
       if (!s) continue;
-      const r = q.insertEvent.run(id, s.ev_id, s.ts, s.kind, s.source, s.tool, s.title, s.body, s.is_error);
+      const r = q.insertEvent.run(id, s.ev_id, s.ts, s.kind, s.source, s.tool, s.title, s.body, s.is_error, s.step_key ?? null);
       added += Number(r.changes);
     }
     pageId = page?.next_page_id;

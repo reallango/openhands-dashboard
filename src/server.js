@@ -7,6 +7,7 @@ import { config, checkConfig } from './config.js';
 import { q } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
+import { iterationLimitHit, iterationsFor } from './budget.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
 import { ACTIVE, ALERT, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
@@ -119,6 +120,8 @@ function convView(r) {
     model: r.model,
     last_step: q.lastEvent.get(r.id)?.title ?? null,
     start_status: task?.status ?? null,
+    iterations: iterationsFor(r.id),
+    iteration_limit_hit: iterationLimitHit(q.lastError.get(r.id)),
   };
 }
 

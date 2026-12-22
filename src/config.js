@@ -31,6 +31,8 @@ export const config = {
   accountIntervalSec: num('ACCOUNT_POLL_SEC', 300),
   stalledMinutes: num('STALLED_MINUTES', 20),
   recentHours: num('RECENT_HOURS', 24),
+  maxIterations: num('MAX_ITERATIONS', 500),
+  budgetWarnPct: (process.env.BUDGET_WARN_PCT || '70,90').split(',').map(v => Number(v.trim())).filter(v => Number.isFinite(v) && v > 0 && v <= 100),
   defaultRepo: process.env.DEFAULT_REPO || '',
   defaultBranch: process.env.DEFAULT_BRANCH || 'main',
 };

@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS conversations (
   event_count INTEGER NOT NULL DEFAULT 0,
   events_cursor TEXT,
   events_done INTEGER NOT NULL DEFAULT 0,
-  last_polled INTEGER
+  last_polled INTEGER,
+  budget_warned TEXT
 );
 CREATE TABLE IF NOT EXISTS start_tasks (
   id TEXT PRIMARY KEY,
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS events (
   title TEXT,
   body TEXT,
   is_error INTEGER NOT NULL DEFAULT 0,
+  step_key TEXT,
   UNIQUE (conv_id, ev_id)
 );
 CREATE INDEX IF NOT EXISTS events_conv ON events (conv_id, seq);
@@ -73,6 +75,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 `);
 
+// Columns added after the first release: older databases get them here, so an existing volume keeps working.
+function addColumn(table, column, type) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
+addColumn('events', 'step_key', 'TEXT');
+addColumn('conversations', 'budget_warned', 'TEXT');
+
 export const q = {
   getConv: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   allConvs: db.prepare('SELECT * FROM conversations ORDER BY COALESCE(updated_at, created_at) DESC'),
@@ -83,9 +93,14 @@ export const q = {
   insertTask: db.prepare(`INSERT INTO start_tasks (id, conversation_id, status, detail, repo, branch, title, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id,
     status = excluded.status, detail = excluded.detail, updated_at = excluded.updated_at`),
-  insertEvent: db.prepare(`INSERT OR IGNORE INTO events (conv_id, ev_id, ts, kind, source, tool, title, body, is_error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+  insertEvent: db.prepare(`INSERT OR IGNORE INTO events (conv_id, ev_id, ts, kind, source, tool, title, body, is_error, step_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
   eventsSince: db.prepare('SELECT seq, ev_id, ts, kind, source, tool, title, body, is_error FROM events WHERE conv_id = ? AND seq > ? ORDER BY seq LIMIT ?'),
+  eventRows: db.prepare('SELECT seq, kind, source, title, step_key FROM events WHERE conv_id = ? ORDER BY seq'),
+  maxIterError: db.prepare("SELECT title, body FROM events WHERE conv_id = ? AND is_error = 1 AND body LIKE '%maximum iterations limit%' ORDER BY seq DESC LIMIT 1"),
+  lastAgentMessage: db.prepare("SELECT body, ts FROM events WHERE conv_id = ? AND kind = 'MessageEvent' AND source = 'agent' ORDER BY seq DESC LIMIT 1"),
+  lastError: db.prepare('SELECT title, body, ts FROM events WHERE conv_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 1'),
+  lastStatusChange: db.prepare("SELECT at, old, new FROM changes WHERE task_id = ? AND what = 'status' ORDER BY seq DESC LIMIT 1"),
   eventsTail: db.prepare('SELECT * FROM (SELECT seq, ev_id, ts, kind, source, tool, title, body, is_error FROM events WHERE conv_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq'),
   eventCount: db.prepare('SELECT COUNT(*) AS n, MAX(ts) AS last FROM events WHERE conv_id = ?'),
   lastEvent: db.prepare("SELECT title, tool, ts FROM events WHERE conv_id = ? AND kind IN ('ActionEvent', 'MessageEvent') ORDER BY seq DESC LIMIT 1"),
@@ -101,7 +116,7 @@ export const q = {
 
 // Upsert a conversation from a partial object; only the given columns change.
 const COLS = ['start_task_id', 'title', 'repo', 'branch', 'sandbox_status', 'execution_status', 'status', 'pr_numbers', 'cost', 'model',
-  'ui_url', 'created_at', 'updated_at', 'last_event_at', 'event_count', 'events_cursor', 'events_done', 'last_polled'];
+  'ui_url', 'created_at', 'updated_at', 'last_event_at', 'event_count', 'events_cursor', 'events_done', 'last_polled', 'budget_warned'];
 export function saveConv(id, fields) {
   const keys = Object.keys(fields).filter(k => COLS.includes(k));
   if (!q.getConv.get(id)) db.prepare('INSERT INTO conversations (id) VALUES (?)').run(id);

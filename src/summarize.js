@@ -131,5 +131,7 @@ export function summarize(ev) {
     default:
       s = { tool: '', title: k, body: '', is_error: 0 };
   }
-  return { ev_id: String(ev.id), ts: ev.timestamp || null, kind: k, source: ev.source || '', ...s };
+  // Several actions of one agent step (parallel tool calls) share an llm_response_id, so that is what counts a step.
+  const stepKey = k === 'ActionEvent' ? String(ev.llm_response_id || ev.id) : null;
+  return { ev_id: String(ev.id), ts: ev.timestamp || null, kind: k, source: ev.source || '', step_key: stepKey, ...s };
 }
