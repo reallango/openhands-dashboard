@@ -217,6 +217,7 @@ function isAlertChange(ch) {
   if (ch.what === 'status') return ALERT.has(ch.new);
   if (ch.what === 'pr') return true;
   if (ch.what === 'start') return ch.new === 'ERROR';
+  if (ch.what === 'budget') return true;
   return false;
 }
 
@@ -239,6 +240,10 @@ function describeChange(ch) {
     return `${v.id} PR opened #${added.join(',#')} "${String(v.title).slice(0, 70)}"`;
   }
   if (ch.what === 'start') return `${v.id} start failed${v.detail ? `: ${String(v.detail).slice(0, 150)}` : ''}`;
+  if (ch.what === 'budget') {
+    const it = iterationsFor(v.id);
+    return `${v.id} budget warning: ${it.pct}% of this run's iterations used (${it.used}/${it.max}); consider asking it to commit and push now`;
+  }
   return `${v.id} ${ch.old || 'new'} -> ${ch.new} "${String(v.title).slice(0, 70)}"`;
 }
 

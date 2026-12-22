@@ -7,6 +7,7 @@ import { db, q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { summarize } from './summarize.js';
 import { syncAccount } from './account.js';
+import { iterationsFor } from './budget.js';
 
 export const bus = new EventEmitter();
 bus.setMaxListeners(1000);
@@ -46,6 +47,22 @@ export function deriveStatus(row) {
 
 function record(taskId, what, oldV, newV) {
   q.addChange.run(taskId, now(), what, oldV ?? null, newV ?? null);
+}
+
+// Record the highest BUDGET_WARN_PCT level this run has reached, once per level per run. A later run (the counter
+// restarted at 0) fires the same levels again; conversations.budget_warned remembers "<run_started_seq>:<level>".
+export function checkBudget(id) {
+  const row = q.getConv.get(id);
+  if (!row || !ACTIVE.has(row.status)) return false;
+  const it = iterationsFor(id);
+  const [runSeq, fired] = String(row.budget_warned ?? '').split(':');
+  const highest = Number(runSeq) === it.run_started_seq ? Number(fired) || 0 : 0;
+  const crossed = config.budgetWarnPct.filter(l => it.pct >= l && l > highest);
+  if (!crossed.length) return false;
+  const level = Math.max(...crossed);
+  record(id, 'budget', null, String(level));
+  saveConv(id, { budget_warned: `${it.run_started_seq}:${level}` });
+  return true;
 }
 
 // Follow-up messages sent through the dashboard: conversation id -> time sent. A short follow-up can run and finish
@@ -187,6 +204,7 @@ async function syncActive() {
       let st = holdRunning(row, deriveStatus(row));
       if (st === 'paused' && TERMINAL.has(row.status)) st = row.status;
       if (st !== row.status) { record(id, 'status', row.status, st); saveConv(id, { status: st }); changed = true; }
+      if (checkBudget(id)) changed = true;
     } catch (e) { noteError(e); }
   }
   return changed;

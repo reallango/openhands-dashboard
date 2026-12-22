@@ -8,7 +8,7 @@ process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ohd-line-'));
 process.env.OPENHANDS_API_BASE = 'https://api.example.test/api/v1';
 process.env.OPENHANDS_API_KEY = 'test-key';
 const { q, saveConv } = await import('../src/db.js');
-const { convView, line, waitFor } = await import('../src/server.js');
+const { convView, describeChange, line, waitFor } = await import('../src/server.js');
 
 const isoAgo = ms => new Date(Date.now() - ms).toISOString();
 const event = (id, kind, title, { source = '', body = '', isError = 0, stepKey = null } = {}) =>
@@ -59,6 +59,17 @@ test('a conversation from a start task shows the start task id shortened, and th
   assert.match(line(v), new RegExp(`^${id} \\(start bbbbbbbb\\) running \\(started 30m ago, last activity 2s ago\\)`));
   assert.match(line(v), /\| last step: \$ npx vitest run$/);
   assert.equal(line(v, { step: false }).includes('last step'), false);
+});
+
+test('a budget change reads as a budget warning with the current numbers', () => {
+  const id = 'aaaaaaaa000000000000000000000107';
+  event(id, 'ConversationStateUpdateEvent', 'Status: running');
+  for (let i = 0; i < 355; i++) event(id, 'ActionEvent', '$ ls', { source: 'agent', stepKey: `resp-${i}` });
+  conv(id, { status: 'running', created_at: isoAgo(60_000), updated_at: isoAgo(1000) });
+  q.addChange.run(id, Date.now(), 'budget', null, '70');
+  const ch = q.changesSince.all(q.maxChange.get().seq - 1).find(c => c.what === 'budget');
+  assert.equal(describeChange(ch),
+    `${id} budget warning: 71% of this run's iterations used (355/500); consider asking it to commit and push now`);
 });
 
 test('waiting with either id answers with both ids in full', async () => {
