@@ -31,8 +31,21 @@ export const config = {
   accountIntervalSec: num('ACCOUNT_POLL_SEC', 300),
   stalledMinutes: num('STALLED_MINUTES', 20),
   recentHours: num('RECENT_HOURS', 24),
+  maxIterations: num('MAX_ITERATIONS', 500),
+  budgetWarnPct: (process.env.BUDGET_WARN_PCT || '70,90').split(',').map(v => Number(v.trim())).filter(v => Number.isFinite(v) && v > 0 && v <= 100),
   defaultRepo: process.env.DEFAULT_REPO || '',
   defaultBranch: process.env.DEFAULT_BRANCH || 'main',
+  checkpoints: /^(1|true|yes|on)$/i.test(process.env.CHECKPOINTS || 'on'),
+  checkpointEvery: num('CHECKPOINT_EVERY', 50),
+  checkpointAtPct: num('CHECKPOINT_AT_PCT', 80),
+  // 0 is meaningful here (no minimum), so it is not treated as "unset" like num() does.
+  checkpointMinIntervalSec: process.env.CHECKPOINT_MIN_INTERVAL_SEC == null ? 120
+    : Math.max(0, Number(process.env.CHECKPOINT_MIN_INTERVAL_SEC) || 0),
+  checkpointMaxFileMb: num('CHECKPOINT_MAX_FILE_MB', 25),
+  checkpointRepoPath: (process.env.CHECKPOINT_REPO_PATH || '').trim(),
+  checkpointBranch: (process.env.CHECKPOINT_BRANCH || '').trim(),
+  checkpointIgnore: (process.env.CHECKPOINT_IGNORE || '').split(',').map(s => s.trim()).filter(Boolean),
+  gitProbeTimeoutSec: num('GIT_PROBE_TIMEOUT_SEC', 60),
 };
 
 export function checkConfig() {

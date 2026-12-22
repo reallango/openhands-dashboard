@@ -70,27 +70,42 @@ async function resume(sandboxId) {
   catch (e) { if (!e.timeout) throw e; }
 }
 
-async function sendDirect(conv, text) {
-  const base = String(conv.conversation_url || '').replace(/\/+$/, '');
+// The agent server of one conversation. conversation_url ends with /api/conversations/<id>; the bash, pause and
+// interrupt routes hang off the root above it. The session key goes only to this URL: never into a log, an error
+// message or a stored row, and only over https (http is allowed only when OPENHANDS_API_BASE is http, i.e. a local test).
+function agentRoot(conv) {
+  const base = String(conv?.conversation_url || '').replace(/\/+$/, '');
   if (!base) throw Object.assign(new Error('OpenHands did not return a conversation URL'), { status: 503 });
-  const url = new URL(`${base}/events`);
+  const url = new URL(base);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && config.openhandsBase.startsWith('http:'))) {
     throw Object.assign(new Error('OpenHands returned a non-https conversation URL'), { status: 502 });
   }
-  if (!conv.session_api_key) throw Object.assign(new Error('OpenHands did not return a session key'), { status: 502 });
+  return base.replace(/\/api\/conversations\/[^/]+$/, '');
+}
+
+async function agentCall(conv, method, p, body, { timeoutMs = 30_000 } = {}) {
+  if (!conv?.session_api_key) throw Object.assign(new Error('OpenHands did not return a session key'), { status: 502 });
+  const url = new URL(agentRoot(conv) + p);
   const res = await fetch(url, {
-    method: 'POST',
+    method,
     headers: { 'X-Session-API-Key': conv.session_api_key, 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ role: 'user', content: [{ type: 'text', text }], run: true }),
-    signal: AbortSignal.timeout(30_000),
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
     redirect: 'error',
   });
   if (!res.ok) {
     // Do not include the response body: this request carries the session key.
-    const err = new Error(`OpenHands POST ${url.pathname} -> HTTP ${res.status}`);
+    const err = new Error(`OpenHands ${method} ${url.pathname} -> HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
+  const text = await res.text();
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+async function sendDirect(conv, text) {
+  await agentCall(conv, 'POST', `/api/conversations/${encodeURIComponent(conv.id)}/events`,
+    { role: 'user', content: [{ type: 'text', text }], run: true });
 }
 
 // Account routes. None of them is in the public API docs: /api/quota/status is what the OpenHands Cloud "Quota" settings
@@ -115,13 +130,40 @@ export const oh = {
     if (since) qs.set('timestamp__gte', since);
     return call('GET', `/conversation/${encodeURIComponent(convId)}/events/search?${qs}`);
   },
-  start: ({ repo, branch, brief, title }) => call('POST', '/app-conversations', {
+  // max_budget_per_run is the only spending ceiling the start request takes; there is no max-iterations field, so it
+  // is only sent when the caller asked for it (an undefined value would override the account default).
+  start: ({ repo, branch, brief, title, maxBudgetUsd }) => call('POST', '/app-conversations', {
     initial_message: { content: [{ type: 'text', text: brief }], run: true },
     selected_repository: repo,
     selected_branch: branch,
     git_provider: 'github',
     title: title || undefined,
+    ...(maxBudgetUsd != null ? { max_budget_per_run: maxBudgetUsd } : {}),
   }),
+  conversation: getConv,
+  // Run a command on the conversation's agent server and wait for it. BashOutput: { stdout, stderr, exit_code, ... }.
+  bash: (conv, command, { cwd, timeoutSec = 300 } = {}) =>
+    agentCall(conv, 'POST', '/api/bash/execute_bash_command',
+      { command, ...(cwd ? { cwd } : {}), timeout: timeoutSec }, { timeoutMs: (timeoutSec + 20) * 1000 }),
+  // Cancel the in-flight LLM call (the conversation goes to paused), or let the current step finish.
+  interrupt: conv => agentCall(conv, 'POST', `/api/conversations/${encodeURIComponent(conv.id)}/interrupt`),
+  pauseConversation: conv => agentCall(conv, 'POST', `/api/conversations/${encodeURIComponent(conv.id)}/pause`),
+  // The app server's sandbox pause, the mirror of the resume call above.
+  pauseSandbox: sandboxId => call('POST', `/sandboxes/${encodeURIComponent(sandboxId)}/pause`, undefined, { timeoutMs: 60_000 }),
+  // Wake a paused sandbox and return the conversation once it runs.
+  wake: async conversationId => {
+    const id = String(conversationId);
+    let conv = await getConv(id);
+    if (!conv) throw Object.assign(new Error(`Conversation ${id} not found`), { status: 404 });
+    if (conv.sandbox_status === 'RUNNING') return conv;
+    if (conv.sandbox_status === 'MISSING') throw Object.assign(new Error('Conversation is archived (its sandbox no longer exists)'), { status: 410 });
+    if (conv.sandbox_status === 'ERROR') throw Object.assign(new Error('Sandbox is in an error state'), { status: 503 });
+    if (conv.sandbox_status === 'PAUSED') {
+      if (!conv.sandbox_id) throw Object.assign(new Error('OpenHands did not return a sandbox id'), { status: 502 });
+      await resume(conv.sandbox_id);
+    }
+    return waitRunning(id);
+  },
   sendMessage: async (conversationId, text) => {
     const id = String(conversationId);
     let conv = await getConv(id);

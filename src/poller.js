@@ -1,18 +1,18 @@
 // Background sync from OpenHands into the local store. Active conversations are polled often, the list
 // less often (and even less when nothing is running). Status changes go to the `changes` table and wake
 // /api/wait listeners through `bus`.
-import { EventEmitter } from 'node:events';
 import { config } from './config.js';
 import { db, q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { summarize } from './summarize.js';
 import { syncAccount } from './account.js';
+import { iterationsFor } from './budget.js';
+import { bus } from './bus.js';
+import { bindCheckpointSettings, redact, runCheckpoint, shouldCheckpoint } from './checkpoint.js';
 
-export const bus = new EventEmitter();
-bus.setMaxListeners(1000);
+export { bus };
 
 export const ACTIVE = new Set(['setting up', 'running', 'waiting', 'stalled']);
-export const ALERT = new Set(['finished', 'error', 'stuck', 'waiting', 'stalled']);
 const TERMINAL = new Set(['finished', 'error', 'stuck']);
 
 export const health = { lastOk: null, lastError: null, lastErrorAt: null, polls: 0 };
@@ -26,6 +26,8 @@ function hasAgentActivity(id) {
 }
 
 export function deriveStatus(row) {
+  // A cancelled conversation stays cancelled until a new message clears cancelled_at (noteMessageSent).
+  if (row.cancelled_at) return 'cancelled';
   const ex = row.execution_status;
   const sb = row.sandbox_status;
   if (sb === 'ERROR' || ex === 'error') return 'error';
@@ -44,8 +46,54 @@ export function deriveStatus(row) {
   return 'idle';
 }
 
-function record(taskId, what, oldV, newV) {
+export function recordChange(taskId, what, oldV, newV) {
   q.addChange.run(taskId, now(), what, oldV ?? null, newV ?? null);
+}
+const record = recordChange;
+
+// Record the highest BUDGET_WARN_PCT level this run has reached, once per level per run. A later run (the counter
+// restarted at 0) fires the same levels again; conversations.budget_warned remembers "<run_started_seq>:<level>".
+export function checkBudget(id) {
+  const row = q.getConv.get(id);
+  if (!row || !ACTIVE.has(row.status)) return false;
+  const it = iterationsFor(id);
+  const [runSeq, fired] = String(row.budget_warned ?? '').split(':');
+  const highest = Number(runSeq) === it.run_started_seq ? Number(fired) || 0 : 0;
+  const crossed = config.budgetWarnPct.filter(l => it.pct >= l && l > highest);
+  if (!crossed.length) return false;
+  const level = Math.max(...crossed);
+  record(id, 'budget', null, String(level));
+  saveConv(id, { budget_warned: `${it.run_started_seq}:${level}` });
+  return true;
+}
+
+// Automatic checkpoints for conversations started through start_task. The decision is a pure function; the work runs
+// in the background and every failure is caught (runCheckpoint records it) so the poller keeps ticking.
+export async function autoCheckpoint(id, statusChange = null) {
+  const row = q.getConv.get(id);
+  // error and stuck are not "active", but a checkpoint right after they happen is the whole point of on_error.
+  if (!row || !(ACTIVE.has(row.status) || row.status === 'error' || row.status === 'stuck')) return null;
+  const stored = q.getSettings.get(id);
+  if (!stored?.checkpoint) return null;
+  let settings;
+  try { settings = JSON.parse(stored.checkpoint); } catch { return null; }
+  const it = iterationsFor(id);
+  const last = q.lastCheckpoint.get(id);
+  const reason = shouldCheckpoint({
+    settings,
+    iterations: it,
+    lastCheckpointIteration: row.last_ckpt_iter ?? 0,
+    firedBudgetCheckpointRun: row.last_ckpt_run ?? null,
+    statusChange,
+    now: now(),
+    lastAt: last?.at ?? null,
+  });
+  if (!reason) return null;
+  // Remember the decision before the work starts, so a failing checkpoint is retried at the interval, not every tick.
+  const fields = { last_ckpt_iter: it.used };
+  if (reason === 'budget') fields.last_ckpt_run = it.run_started_seq;
+  saveConv(id, fields);
+  return runCheckpoint(id, { reason });
 }
 
 // Follow-up messages sent through the dashboard: conversation id -> time sent. A short follow-up can run and finish
@@ -59,9 +107,9 @@ const HOLD = new Set(['finished', 'waiting', 'idle', 'paused', 'setting up']);
 export function noteMessageSent(id) {
   sentAt.set(id, now());
   const old = q.getConv.get(id);
-  if (old && old.status !== 'running') {
+  if (old && (old.status !== 'running' || old.cancelled_at)) {
     record(id, 'status', old.status, 'running');
-    saveConv(id, { status: 'running' });
+    saveConv(id, { status: 'running', cancelled_at: null });
     bus.emit('change');
   }
   refreshSoon(id);
@@ -129,7 +177,7 @@ export async function syncEvents(id, maxPages = 10) {
       const s = summarize(ev);
       if (ev.timestamp && (!since || ev.timestamp > since)) since = ev.timestamp;
       if (!s) continue;
-      const r = q.insertEvent.run(id, s.ev_id, s.ts, s.kind, s.source, s.tool, s.title, s.body, s.is_error);
+      const r = q.insertEvent.run(id, s.ev_id, s.ts, s.kind, s.source, s.tool, s.title, s.body, s.is_error, s.step_key ?? null);
       added += Number(r.changes);
     }
     pageId = page?.next_page_id;
@@ -153,6 +201,8 @@ async function syncStartTasks() {
     if (old?.status !== t.status) { record(t.id, 'start', old?.status, t.status); changed = true; }
     if (t.app_conversation_id) {
       saveConv(t.app_conversation_id, { start_task_id: t.id });
+      // Checkpoint settings were stored against the start task id; the conversation id is known only now.
+      bindCheckpointSettings(t.id, t.app_conversation_id);
       if (t.status === 'READY' && old?.status !== 'READY') record(t.id, 'conversation', null, t.app_conversation_id);
     }
   }
@@ -186,7 +236,16 @@ async function syncActive() {
       if (!row) continue;
       let st = holdRunning(row, deriveStatus(row));
       if (st === 'paused' && TERMINAL.has(row.status)) st = row.status;
-      if (st !== row.status) { record(id, 'status', row.status, st); saveConv(id, { status: st }); changed = true; }
+      let statusChange = null;
+      if (st !== row.status) {
+        record(id, 'status', row.status, st);
+        saveConv(id, { status: st });
+        statusChange = { from: row.status, to: st };
+        changed = true;
+      }
+      if (checkBudget(id)) changed = true;
+      // Fire and forget: a checkpoint can take a minute and must never hold up the tick.
+      autoCheckpoint(id, statusChange).catch(e => console.error(`[checkpoint] ${id.slice(0, 8)}: ${redact(e.message)}`));
     } catch (e) { noteError(e); }
   }
   return changed;

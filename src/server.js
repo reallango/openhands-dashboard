@@ -2,26 +2,32 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { config, checkConfig } from './config.js';
-import { q } from './db.js';
+import { q, saveConv } from './db.js';
 import { oh } from './openhands.js';
 import { createMcp } from './mcp.js';
+import { iterationLimitHit, iterationsFor } from './budget.js';
+import {
+  checkpointText, gitStateFor, redact, resolveCheckpointSettings, runCheckpoint, withTimeout,
+} from './checkpoint.js';
 import { acct, accountDetails, accountLine, accountView, quotaNow, syncAccount } from './account.js';
-import { ACTIVE, ALERT, bus, health, noteMessageSent, startPoller, syncEvents, trackStartTask } from './poller.js';
+import { ACTIVE, bus, health, noteMessageSent, recordChange, startPoller, syncEvents, trackStartTask } from './poller.js';
 import {
   COOKIE, createSession, destroySession, getSession, loginBlockedFor, noteLoginFailure, noteLoginSuccess,
   parseCookies, safeEqual, sessionCookie, validHashFormat, verifyPassword,
 } from './auth.js';
 
-const missing = checkConfig();
-if (missing.length) {
-  console.error(`Missing or invalid configuration:\n  - ${missing.join('\n  - ')}\nSee .env.example and the README.`);
-  process.exit(1);
-}
-if (!validHashFormat(config.adminPasswordHash)) {
-  console.error('ADMIN_PASSWORD_HASH is not in the expected format (scrypt:N:r:p:salt:hash). Create one with: node scripts/hash-password.js');
-  process.exit(1);
+function checkStartup() {
+  const missing = checkConfig();
+  if (missing.length) {
+    console.error(`Missing or invalid configuration:\n  - ${missing.join('\n  - ')}\nSee .env.example and the README.`);
+    process.exit(1);
+  }
+  if (!validHashFormat(config.adminPasswordHash)) {
+    console.error('ADMIN_PASSWORD_HASH is not in the expected format (scrypt:N:r:p:salt:hash). Create one with: node scripts/hash-password.js');
+    process.exit(1);
+  }
 }
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -119,6 +125,8 @@ function convView(r) {
     model: r.model,
     last_step: q.lastEvent.get(r.id)?.title ?? null,
     start_status: task?.status ?? null,
+    iterations: iterationsFor(r.id),
+    iteration_limit_hit: iterationLimitHit(q.lastError.get(r.id)),
   };
 }
 
@@ -147,13 +155,44 @@ function allTasks() {
   return [...pending, ...convs].sort((a, b) => (ms(b.last_activity) || 0) - (ms(a.last_activity) || 0));
 }
 
-function line(v) {
+// From this share of the run's iterations on, a line says so. Same default as BUDGET_WARN_PCT's first level.
+const warnFrom = () => (config.budgetWarnPct.length ? Math.min(...config.budgetWarnPct) : 70);
+
+// The age is the time since the last activity; for a task that is still going, the start time is shown too.
+function ageText(v) {
+  const last = ago(v.last_activity);
+  const started = ago(v.created_at);
+  if (ACTIVE.has(v.status)) {
+    return `(${started === '-' ? 'start unknown' : `started ${started} ago`}, ${last === '-' ? 'no activity yet' : `last activity ${last} ago`})`;
+  }
+  return last === '-' ? 'age unknown' : `${last} ago`;
+}
+
+// used/max of the current run, and how close that is to the cap. Only meaningful while the run is going or failed.
+function iterationSuffix(v) {
+  const it = v.iterations;
+  if (!it || !(ACTIVE.has(v.status) || v.status === 'error')) return '';
+  const from = warnFrom();
+  const warn = it.pct >= from ? ` !! ${it.pct}% of this run's iterations used` : '';
+  const hit = v.status === 'error' && v.iteration_limit_hit
+    ? ' | hit the iteration limit of this run; send_message starts a new run (counter restarts, context is kept)' : '';
+  return ` it ${it.used}/${it.max}${warn}${hit}`;
+}
+
+function line(v, { step = true } = {}) {
   const pr = v.prs?.length ? ` PR#${v.prs.join(',#')}` : '';
   const where = v.repo ? ` ${v.repo}@${v.branch || '?'}` : '';
   const start = v.status === 'setting up' && v.start_status && v.start_status !== 'READY' ? ` (${v.start_status})` : '';
-  const last = v.last_step && ACTIVE.has(v.status) ? ` | ${v.last_step.slice(0, 90)}` : '';
+  // A conversation started by a start task carries both ids: the start task id is what /api/start returned.
+  const startRef = v.start_task_id ? ` (start ${String(v.start_task_id).slice(0, 8)})` : '';
+  const last = step && v.last_step && ACTIVE.has(v.status) ? ` | last step: ${v.last_step.slice(0, 90)}` : '';
   const err = v.detail && v.status === 'error' ? ` | ${String(v.detail).slice(0, 120)}` : '';
-  return `${v.id} ${v.status}${start} ${ago(v.last_activity)}${where}${pr} "${String(v.title).slice(0, 70)}"${last}${err}`;
+  return `${v.id}${startRef} ${v.status}${start} ${ageText(v)}${where}${pr}${iterationSuffix(v)} "${String(v.title).slice(0, 70)}"${last}${err}`;
+}
+
+// Both ids in full, for the replies that must not leave the caller guessing which id to use next.
+function idsLine(v) {
+  return `ids: conversation_id=${v.id}${v.start_task_id ? ` start_task_id=${v.start_task_id}` : ''}`;
 }
 
 // ---------- lookups for /api/wait ----------
@@ -181,14 +220,37 @@ function viewFor(ref) {
   return t ? taskView(t) : { id: ref.taskId || ref.convId, status: 'unknown', title: '', prs: [] };
 }
 
-function isAlertChange(ch) {
-  if (ch.what === 'status') return ALERT.has(ch.new);
-  if (ch.what === 'pr') return true;
-  if (ch.what === 'start') return ch.new === 'ERROR';
-  return false;
+// The kinds of change a waiter can ask for. checkpoint exists for part 2 and is deliberately not a default: the
+// checkpoint pushes will be frequent, and waking a waiter for each one would be noise.
+const EVENT_KINDS = ['finished', 'error', 'stuck', 'waiting', 'stalled', 'pr', 'budget', 'cancelled', 'checkpoint', 'start_error'];
+const DEFAULT_EVENTS = ['finished', 'error', 'stuck', 'waiting', 'stalled', 'pr', 'start_error', 'budget', 'cancelled'];
+
+function changeKind(ch) {
+  if (ch.what === 'status') return ch.new;
+  if (ch.what === 'pr') return 'pr';
+  if (ch.what === 'budget') return 'budget';
+  if (ch.what === 'start') return ch.new === 'ERROR' ? 'start_error' : null;
+  if (ch.what === 'cancelled' || ch.what === 'checkpoint') return ch.what;
+  return null;
 }
 
-function matchingChanges(refs, since) {
+// `events` is an array of kind names, a comma-separated string, or nothing (the default list).
+function parseEventKinds(events) {
+  if (events == null || events === '') return DEFAULT_EVENTS;
+  const names = (Array.isArray(events) ? events : String(events).split(',')).map(s => String(s).trim()).filter(Boolean);
+  if (!names.length) return DEFAULT_EVENTS;
+  const unknown = names.filter(n => !EVENT_KINDS.includes(n));
+  if (unknown.length) {
+    throw new UserError(`Unknown event kind${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}. Allowed: ${EVENT_KINDS.join(', ')}`, 400);
+  }
+  return names;
+}
+
+function isAlertChange(ch) {
+  return DEFAULT_EVENTS.includes(changeKind(ch));
+}
+
+function matchingChanges(refs, since, kinds = DEFAULT_EVENTS) {
   const ids = new Set();
   for (const r of refs) {
     if (r.unknown) ids.add(r.unknown);
@@ -196,7 +258,7 @@ function matchingChanges(refs, since) {
     const convId = r.convId || (r.taskId && q.getTask.get(r.taskId)?.conversation_id);
     if (convId) ids.add(convId);
   }
-  return q.changesSince.all(since).filter(ch => isAlertChange(ch) && (!refs.length || ids.has(ch.task_id)));
+  return q.changesSince.all(since).filter(ch => kinds.includes(changeKind(ch)) && (!refs.length || ids.has(ch.task_id)));
 }
 
 function describeChange(ch) {
@@ -207,6 +269,10 @@ function describeChange(ch) {
     return `${v.id} PR opened #${added.join(',#')} "${String(v.title).slice(0, 70)}"`;
   }
   if (ch.what === 'start') return `${v.id} start failed${v.detail ? `: ${String(v.detail).slice(0, 150)}` : ''}`;
+  if (ch.what === 'budget') {
+    const it = iterationsFor(v.id);
+    return `${v.id} budget warning: ${it.pct}% of this run's iterations used (${it.used}/${it.max}); consider asking it to commit and push now`;
+  }
   return `${v.id} ${ch.old || 'new'} -> ${ch.new} "${String(v.title).slice(0, 70)}"`;
 }
 
@@ -229,27 +295,75 @@ function summaryText({ all = false } = {}) {
   return { cursor, items, text: `${lines.length ? lines.join('\n') : 'no active or recent tasks'}${acctLine ? `\n${acctLine}` : ''}\ncursor=${cursor}${stale}` };
 }
 
-// Resolves when one of the tasks reaches an alert state (or on timeout / abort).
-function waitFor({ ids = [], timeoutSec = 600, since } = {}, signal) {
+// Absolute ISO time from either an OpenHands timestamp string or a milliseconds number (change rows store the latter).
+function toIso(t) {
+  if (typeof t === 'number' && Number.isFinite(t)) return new Date(t).toISOString();
+  const v = ms(t);
+  return Number.isFinite(v) ? new Date(v).toISOString() : null;
+}
+
+// When the task reached its current status: the last 'status' change row, else the start task's last 'start' row.
+function statusSince(v) {
+  const own = v.id && q.getConv.get(v.id) ? q.lastChange.get(v.id, 'status') : null;
+  const started = !own && v.start_task_id ? q.lastChange.get(v.start_task_id, 'start') : null;
+  return toIso(own?.at ?? started?.at);
+}
+
+// The JSON shape of a wait reply (also used by get_state's neighbours); timestamps are absolute ISO strings.
+function waitJson(reason, cursor, changes, views) {
+  return {
+    timed_out: reason === 'timeout',
+    reason,
+    cursor,
+    changes: changes.map(ch => {
+      const ref = resolveId(ch.task_id);
+      const convId = ref?.convId ?? null;
+      return {
+        seq: ch.seq,
+        at: new Date(ch.at).toISOString(),
+        task_id: ch.task_id,
+        conversation_id: convId,
+        start_task_id: ref?.taskId ?? (convId ? q.getConv.get(convId)?.start_task_id ?? null : null),
+        kind: changeKind(ch),
+        old: ch.old,
+        new: ch.new,
+        text: describeChange(ch),
+      };
+    }),
+    tasks: views.map(v => ({ ...v, started_at: toIso(v.created_at), last_activity_at: toIso(v.last_activity), status_since: statusSince(v) })),
+  };
+}
+
+// Resolves when one of the tasks reaches one of the requested kinds of change (or on timeout / abort).
+function waitFor({ ids = [], timeoutSec = 600, since, events } = {}, signal) {
   const refs = ids.map(resolveId);
-  const timeout = Math.min(Math.max(Number(timeoutSec) || 600, 1), 1800) * 1000;
+  const kinds = parseEventKinds(events);
+  const seconds = Math.min(Math.max(Number(timeoutSec) || 600, 1), 1800);
+  const timeout = seconds * 1000;
   const hasSince = since != null && since !== '';
   const from = hasSince ? Number(since) || 0 : q.maxChange.get().seq;
 
   const result = (reason, changes) => {
     const cursor = q.maxChange.get().seq;
     const views = refs.map(viewFor);
-    const head = reason === 'timeout' ? 'timeout (no change)' : reason === 'aborted' ? 'aborted'
+    const json = waitJson(reason, cursor, changes, views);
+    const head = reason === 'timeout'
+      // A timeout says nothing about the task, so the agent's latest command (which looks like news) is left out.
+      ? `timeout after ${seconds}s: no matching event (cursor unchanged: ${cursor})`
+      : reason === 'aborted' ? 'aborted'
       : changes.length ? changes.map(c => `changed: ${describeChange(c)}`).join('\n') : `already ${reason}`;
-    return { reason, cursor, changes: changes.map(describeChange), tasks: views, text: `${head}\ncursor=${cursor}${views.length ? `\n${views.map(line).join('\n')}` : ''}` };
+    // The task lines show the start task id shortened; the ids line under them gives both in full, so a caller can
+    // keep waiting with whichever id it has.
+    const body = [head, `cursor=${cursor}`, ...views.map(v => line(v, { step: reason !== 'timeout' })), ...views.map(idsLine)];
+    return { ...json, text: body.join('\n') };
   };
 
-  // Without `since`, a task that is already in an alert state answers at once, so a wait never hangs on a finished task.
+  // Without `since`, a task that is already in a requested state answers at once, so a wait never hangs on a done task.
   if (!hasSince && refs.length) {
-    const done = refs.map(viewFor).filter(v => ALERT.has(v.status));
+    const done = refs.map(viewFor).filter(v => kinds.includes(v.status));
     if (done.length) return Promise.resolve(result(done.map(v => v.status).join(','), []));
   }
-  const now = matchingChanges(refs, from);
+  const now = matchingChanges(refs, from, kinds);
   if (now.length) return Promise.resolve(result('changed', now));
 
   return new Promise(resolve => {
@@ -262,12 +376,103 @@ function waitFor({ ids = [], timeoutSec = 600, since } = {}, signal) {
       signal?.removeEventListener('abort', onAbort);
       resolve(result(reason, ch));
     };
-    const check = () => { const ch = matchingChanges(refs, from); if (ch.length) finish('changed', ch); };
+    const check = () => { const ch = matchingChanges(refs, from, kinds); if (ch.length) finish('changed', ch); };
     const onAbort = () => finish('aborted', []);
     const timer = setTimeout(() => finish('timeout', []), timeout);
     bus.on('change', check);
     signal?.addEventListener('abort', onAbort);
   });
+}
+
+// ---------- get_state ----------
+// Everything known about one conversation in one call: ids, status and when it changed, the run's iteration budget,
+// the latest agent message and error. checkpoints and git are placeholders that part 2 fills in.
+function checkpointsFor(id, limit = 10) {
+  return q.checkpointsFor.all(id, limit).map(r => ({
+    at: r.at ? new Date(r.at).toISOString() : null,
+    reason: r.reason,
+    branch: r.branch,
+    sha: r.sha,
+    ok: !!r.ok,
+    files: r.files,
+    detail: r.detail,
+  }));
+}
+
+async function stateFor(rawId, { live = true } = {}) {
+  const ref = resolveId(rawId);
+  const convId = ref?.convId || (ref?.taskId && q.getTask.get(ref.taskId)?.conversation_id);
+  const c = convId && q.getConv.get(convId);
+  if (!c) throw new UserError('Unknown conversation', 404);
+  const v = convView(c);
+  const msg = q.lastAgentMessage.get(c.id);
+  const err = q.lastError.get(c.id);
+  const git = await gitStateFor(c.id, { live });
+  return {
+    conversation_id: c.id,
+    start_task_id: c.start_task_id ?? ref.taskId ?? null,
+    title: c.title || '(untitled)',
+    status: c.status || 'setting up',
+    status_since: statusSince(v),
+    execution_status: c.execution_status,
+    sandbox_status: c.sandbox_status,
+    repo: c.repo,
+    base_branch: c.branch,
+    prs: v.prs.map(n => ({ number: n, url: c.repo ? `https://github.com/${c.repo}/pull/${n}` : null })),
+    cost: c.cost,
+    model: c.model,
+    created_at: c.created_at,
+    updated_at: c.updated_at,
+    last_activity_at: toIso(v.last_activity),
+    iterations: v.iterations,
+    last_agent_message: msg?.body ?? null,
+    last_error: err ? { title: err.title, body: err.body } : null,
+    checkpoints: checkpointsFor(c.id),
+    git,
+  };
+}
+
+function stateText(s) {
+  const it = s.iterations;
+  const lines = [
+    `conversation_id: ${s.conversation_id}`,
+    `start_task_id: ${s.start_task_id ?? '(none)'}`,
+    `title: ${s.title}`,
+    `status: ${s.status}${s.status_since ? ` since ${s.status_since}` : ''}`,
+    `execution_status: ${s.execution_status ?? '-'}; sandbox_status: ${s.sandbox_status ?? '-'}`,
+    `repo: ${s.repo ?? '-'}; base_branch: ${s.base_branch ?? '-'}`,
+    `prs: ${s.prs.length ? s.prs.map(p => `#${p.number} ${p.url}`).join(', ') : 'none'}`,
+    `cost: ${s.cost != null ? `$${Number(s.cost).toFixed(4)}` : '-'}; model: ${s.model ?? '-'}`,
+    `created_at: ${s.created_at ?? '-'}; updated_at: ${s.updated_at ?? '-'}; last_activity_at: ${s.last_activity_at ?? '-'}`,
+    `iterations: ${it.used}/${it.max} of this run (${it.left} left, ${it.pct}%)`,
+  ];
+  if (s.last_error) lines.push(`last_error: ${s.last_error.title}${s.last_error.body ? `\n  ${s.last_error.body.replace(/\n/g, '\n  ')}` : ''}`);
+  else lines.push('last_error: none');
+  if (s.last_agent_message) lines.push(`last_agent_message:\n${s.last_agent_message.replace(/\n/g, '\n  ')}`);
+  else lines.push('last_agent_message: none');
+  if (s.checkpoints.length) {
+    const rows = s.checkpoints.map(c => `  ${c.at} ${c.branch ?? '?'}@${String(c.sha ?? '').slice(0, 7)} ${c.reason} `
+      + `${c.ok ? 'ok' : 'failed'}${c.files ? ` ${c.files} files` : ''}${c.detail ? ` (${String(c.detail).split('\n')[0].slice(0, 120)})` : ''}`);
+    lines.push(`checkpoints (${s.checkpoints.length}, newest first):\n${rows.join('\n')}`);
+  } else lines.push('checkpoints: none yet');
+  lines.push(gitText(s.git));
+  return lines.join('\n');
+}
+
+function gitText(g) {
+  const known = g.last_known
+    ? `; last checkpoint ${g.last_known.branch}@${String(g.last_known.sha ?? '').slice(0, 7)} at ${g.last_known.at}` : '';
+  if (!g.available) return `git: not available (${g.reason})${known}`;
+  const files = g.uncommitted_count
+    ? `; ${g.uncommitted_count} uncommitted: ${g.uncommitted_files.slice(0, 5).join(', ')}${g.uncommitted_count > 5 ? ', …' : ''}`
+    : '; no uncommitted changes';
+  return `git: branch ${g.branch ?? '?'}, HEAD ${String(g.head_sha ?? '-').slice(0, 7)}${files}; `
+    + `remote ${g.remote_sha ? String(g.remote_sha).slice(0, 7) : 'none'}, unpushed ${g.unpushed_commits}`;
+}
+
+async function stateData(rawId, { live = true } = {}) {
+  const json = await stateFor(rawId, { live });
+  return { json, text: stateText(json) };
 }
 
 const lastOnDemand = new Map();
@@ -298,20 +503,107 @@ async function startTask(body = {}) {
   const branch = String(body.branch || config.defaultBranch).trim();
   const brief = String(body.brief || body.text || '').trim();
   const title = body.title ? String(body.title).trim().slice(0, 200) : undefined;
+  const maxBudgetUsd = body.max_budget_usd ?? body.maxBudgetUsd;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new UserError('repo must look like owner/name');
   if (!/^[\w./-]{1,200}$/.test(branch)) throw new UserError('branch is not valid');
   if (!brief || brief.length > 200_000) throw new UserError('brief is required (max 200000 characters)');
+  let checkpoint;
+  try { checkpoint = resolveCheckpointSettings(body.checkpoint); } catch (e) { throw new UserError(e.message, e.status || 400); }
+  if (maxBudgetUsd != null && !(Number.isFinite(Number(maxBudgetUsd)) && Number(maxBudgetUsd) > 0)) {
+    throw new UserError('max_budget_usd must be a positive number of US dollars');
+  }
   // The count only grows until reset_at, so a 0 seen earlier today still holds (quotaNow undoes it once the reset passed).
   const quota = quotaNow();
   if (quota && quota.remaining <= 0) {
     throw new UserError(`The daily sandbox limit is used up (${quota.used_today}/${quota.daily_limit}); it resets at ${quota.reset_at || 'the next reset'}`, 429);
   }
   let task;
-  try { task = await oh.start({ repo, branch, brief, title }); } catch (e) { throw new UserError(e.message, 502); }
+  try { task = await oh.start({ repo, branch, brief, title, maxBudgetUsd: maxBudgetUsd != null ? Number(maxBudgetUsd) : undefined }); }
+  catch (e) { throw new UserError(e.message, 502); }
   if (!task?.id) throw new UserError('OpenHands did not return a start task', 502);
   trackStartTask(task, { repo, branch, title });
+  // Automatic checkpoints are for conversations started here: the settings live against the start task id until the
+  // poller learns the conversation id and binds them.
+  q.setSettings.run(task.id, task.id, JSON.stringify(checkpoint));
   // As of the last account check, so this new sandbox is not counted yet.
-  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch, sandboxes_left: quota ? quota.remaining : null };
+  return { start_task_id: task.id, status: task.status, conversation_id: task.app_conversation_id ?? null, repo, branch,
+    max_budget_usd: maxBudgetUsd != null ? Number(maxBudgetUsd) : null, checkpoint, sandboxes_left: quota ? quota.remaining : null };
+}
+
+// The conversation behind an id that may be a conversation id, a start task id or a prefix of either.
+function conversationRef(rawId) {
+  const ref = resolveId(rawId);
+  if (!ref || ref.unknown) throw new UserError('Unknown conversation', 404);
+  const id = ref.convId || (ref.taskId && q.getTask.get(ref.taskId)?.conversation_id);
+  if (!id) throw new UserError('That start task has no conversation yet', 409);
+  if (!q.getConv.get(id)) throw new UserError('Unknown conversation', 404);
+  return id;
+}
+
+async function checkpointNow(rawId, { branch, resume = true } = {}) {
+  const id = conversationRef(rawId);
+  let r;
+  try {
+    r = await runCheckpoint(id, { reason: 'manual', resume: !!resume, branch });
+  } catch (e) {
+    if (e.status === 404) throw new UserError('Unknown conversation', 404);
+    throw new UserError(redact(e.message), e.status || 400);
+  }
+  return { conversation_id: id, ...r, text: checkpointText(id, r) };
+}
+
+// Push the work in progress, stop the agent and park the sandbox. The steps are reported one by one; a failing step
+// never stops the next one, because a cancellation that half-happened must still end in a stopped conversation.
+async function cancelTask(rawId, { pushWip = true, pauseSandbox = true } = {}) {
+  const id = conversationRef(rawId);
+  const row = q.getConv.get(id);
+  const steps = { checkpoint: null, interrupted: false, paused: false };
+  if (row.cancelled_at) {
+    const at = new Date(row.cancelled_at).toISOString();
+    return { conversation_id: id, status: 'cancelled', already_cancelled: true, ...steps,
+      text: `already cancelled at ${at}; nothing to do` };
+  }
+  let conv = null;
+  let convError = null;
+  try { conv = await oh.conversation(id); } catch (e) { convError = redact(e.message); }
+
+  const running = conv?.sandbox_status === 'RUNNING';
+  if (pushWip && running) {
+    try { steps.checkpoint = await withTimeout(runCheckpoint(id, { reason: 'cancel' }), 90_000); }
+    catch (e) { steps.checkpoint = { ok: false, error: redact(e.message, [conv.session_api_key]) }; }
+  }
+  if (running) {
+    try {
+      await oh.interrupt(conv);
+      steps.interrupted = true;
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) {
+        // Older agent servers have no interrupt route; pause lets the current step finish instead.
+        try { await oh.pauseConversation(conv); steps.interrupted = true; } catch (e2) { steps.interrupt_error = redact(e2.message); }
+      } else {
+        steps.interrupt_error = redact(e.message);
+      }
+    }
+  }
+  if (pauseSandbox && conv?.sandbox_id) {
+    try { await oh.pauseSandbox(conv.sandbox_id); steps.paused = true; } catch (e) { steps.pause_error = redact(e.message); }
+  }
+  recordChange(id, 'status', row.status, 'cancelled');
+  saveConv(id, { status: 'cancelled', cancelled_at: Date.now() });
+  bus.emit('change');
+
+  const checkpointLine = !pushWip ? 'skipped (push_wip=false)'
+    : !running ? `skipped (sandbox is ${conv?.sandbox_status ?? 'unknown'})`
+      : checkpointText(id, steps.checkpoint);
+  const text = [
+    `cancelled ${id}`,
+    `checkpoint: ${checkpointLine}`,
+    `interrupted: ${steps.interrupted ? 'yes' : 'no'}${steps.interrupt_error ? ` (${steps.interrupt_error})` : ''}`,
+    `sandbox paused: ${steps.paused ? 'yes' : 'no'}${steps.pause_error ? ` (${steps.pause_error})` : ''}`,
+    ...(convError ? [`note: could not read the conversation: ${convError}`] : []),
+    'status: cancelled',
+  ].join('\n');
+  return { conversation_id: id, status: 'cancelled', already_cancelled: false, ...steps, text };
 }
 
 async function sendMessage(rawId, text) {
@@ -346,11 +638,15 @@ function summary(req, res, url) {
 async function wait(req, res, url) {
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  const r = await waitFor({
-    ids: (url.searchParams.get('ids') || '').split(',').map(s => s.trim()).filter(Boolean),
-    timeoutSec: url.searchParams.get('timeout'),
-    since: url.searchParams.get('since'),
-  }, ac.signal);
+  let r;
+  try {
+    r = await waitFor({
+      ids: (url.searchParams.get('ids') || '').split(',').map(s => s.trim()).filter(Boolean),
+      timeoutSec: url.searchParams.get('timeout'),
+      since: url.searchParams.get('since'),
+      events: url.searchParams.get('events'),
+    }, ac.signal);
+  } catch (e) { return sendErr(res, e); }
   if (r.reason === 'aborted' || res.destroyed) return;
   const { text: body, ...json } = r;
   return wantsJson(url) ? send(res, 200, json) : text(res, 200, body);
@@ -374,6 +670,32 @@ async function message(req, res, id) {
   let body;
   try { body = JSON.parse(await readBody(req, 1024 * 1024)); } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
   try { send(res, 200, await sendMessage(id, body?.text)); } catch (e) { return sendErr(res, e); }
+}
+
+async function checkpointRoute(req, res, url, id) {
+  let body;
+  try {
+    const raw = (await readBody(req, 16 * 1024)).trim();
+    body = raw ? JSON.parse(raw) : {};
+  } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const r = await checkpointNow(id, { branch: body?.branch, resume: body?.resume !== false });
+    const { text: out, ...json } = r;
+    return wantsJson(url) ? send(res, 200, json) : text(res, 200, out);
+  } catch (e) { return sendErr(res, e); }
+}
+
+async function cancelRoute(req, res, url, id) {
+  let body;
+  try {
+    const raw = (await readBody(req, 16 * 1024)).trim();
+    body = raw ? JSON.parse(raw) : {};
+  } catch (e) { return fail(res, e.status || 400, e.status ? e.message : 'Body must be JSON'); }
+  try {
+    const r = await cancelTask(id, { pushWip: body?.push_wip !== false, pauseSandbox: body?.pause_sandbox !== false });
+    const { text: out, ...json } = r;
+    return wantsJson(url) ? send(res, 200, json) : text(res, 200, out);
+  } catch (e) { return sendErr(res, e); }
 }
 
 async function login(req, res) {
@@ -410,6 +732,9 @@ const mcp = createMcp({
   start: startTask,
   send: sendMessage,
   account: accountTool,
+  state: stateData,
+  checkpoint: checkpointNow,
+  cancel: cancelTask,
 });
 
 // The MCP endpoint takes only the API token (no browser session, so no CSRF exposure) and refuses cross-origin
@@ -477,6 +802,13 @@ async function handle(req, res) {
     return send(res, 200, who.kind === 'session' ? { user: config.adminUser, csrf: who.session.csrf, defaultRepo: config.defaultRepo, defaultBranch: config.defaultBranch } : { user: 'api-token' });
   }
   if (method === 'GET' && p === '/api/summary') return summary(req, res, url);
+  if (method === 'GET' && p === '/api/state') {
+    try {
+      const live = !['0', 'false', 'no'].includes(String(url.searchParams.get('live') ?? '').toLowerCase());
+      const r = await stateData(url.searchParams.get('id'), { live });
+      return wantsJson(url) ? send(res, 200, r.json) : text(res, 200, r.text);
+    } catch (e) { return sendErr(res, e); }
+  }
   if (method === 'GET' && p === '/api/wait') return wait(req, res, url);
   if (method === 'GET' && p === '/api/health') return send(res, 200, health);
   if (method === 'GET' && p === '/api/account') {
@@ -496,6 +828,10 @@ async function handle(req, res) {
   if (m && method === 'GET') return events(req, res, url, convIdOf(m[1]));
   m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/messages$/);
   if (m && method === 'POST') return message(req, res, m[1]);
+  m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/checkpoint$/);
+  if (m && method === 'POST') return checkpointRoute(req, res, url, m[1]);
+  m = p.match(/^\/api\/conversations\/([\w-]{8,64})\/cancel$/);
+  if (m && method === 'POST') return cancelRoute(req, res, url, m[1]);
   m = p.match(/^\/api\/conversations\/([\w-]{8,64})$/);
   if (m && method === 'GET') {
     const c = q.getConv.get(convIdOf(m[1]));
@@ -505,15 +841,26 @@ async function handle(req, res) {
   fail(res, 404, 'Not found');
 }
 
-const server = http.createServer((req, res) => {
-  handle(req, res).catch(e => {
-    console.error(`[http] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);
-    if (!res.headersSent) fail(res, 500, 'Internal error');
+function main() {
+  checkStartup();
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(e => {
+      console.error(`[http] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);
+      if (!res.headersSent) fail(res, 500, 'Internal error');
+    });
   });
-});
-server.requestTimeout = 60_000; // receiving the request; long-poll responses are not limited by this
-server.listen(config.port, () => {
-  console.log(`OpenHands dashboard listening on port ${config.port} (data in ${config.dataDir})`);
-  startPoller();
-});
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
+  server.requestTimeout = 60_000; // receiving the request; long-poll responses are not limited by this
+  server.listen(config.port, () => {
+    console.log(`OpenHands dashboard listening on port ${config.port} (data in ${config.dataDir})`);
+    startPoller();
+  });
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
+}
+
+// The formatting and waiting helpers are exported for the tests; the HTTP server only starts when this file is the
+// program that was run (node src/server.js), not when a test imports it.
+export {
+  allTasks, cancelTask, checkpointNow, convView, describeChange, line, resolveId, startTask, stateData, stateFor, stateText,
+  summaryText, waitFor,
+};
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();
