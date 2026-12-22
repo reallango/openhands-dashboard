@@ -116,7 +116,7 @@ export const TOOLS = [
   {
     name: 'send_message',
     title: 'Send a message to a conversation',
-    description: 'Sends a follow-up user message to an existing conversation and starts the agent again (resuming a paused sandbox first). Use it to ask an agent to commit, push and open the PR after it stopped. Returns the conversation id and a cursor for wait_for_tasks.',
+    description: 'Sends a follow-up user message to an existing conversation and starts the agent again (resuming a paused sandbox first). Use it to ask an agent to commit, push and open the PR after it stopped, or after it hit the iteration limit: a follow-up starts a new run whose iteration counter restarts at 0, while the context window is kept. Returns the conversation id and a cursor for wait_for_tasks.',
     inputSchema: {
       type: 'object',
       properties: {
