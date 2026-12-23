@@ -137,7 +137,7 @@ test('start_task passes max_budget_usd through and shows it', async () => {
 test('the server info and instructions carry the new version and the per-run cap', async () => {
   const { ops } = fakeOps();
   const body = await call(createMcp(ops), { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
-  assert.equal(body.result.serverInfo.version, '0.6.0');
+  assert.equal(body.result.serverInfo.version, '0.6.1');
   assert.match(body.result.instructions, /PER RUN, not per conversation/);
   assert.match(body.result.instructions, /get_state/);
 });

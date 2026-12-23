@@ -193,3 +193,101 @@ test('a clean work tree with no wip branch yet pushes nothing', () => {
   assert.equal(spawnSync('git', ['--git-dir', origin, 'rev-parse', '--verify', 'wip/clean001'], { encoding: 'utf8' }).status, 128,
     'the branch was not created');
 });
+
+// --- sandbox-like clones and the .openhands default (0.6.1) ---
+
+// The OpenHands sandbox clone only fetches the branch it was started on, so a push to wip/... leaves no remote-tracking
+// ref behind and the local refs cannot tell that the branch already holds this tree.
+function narrowFetch(repo) {
+  git(['config', 'remote.origin.fetch', '+refs/heads/agent-work:refs/remotes/origin/agent-work'], repo);
+}
+
+test('a second checkpoint with nothing new pushes nothing even when the clone keeps no remote-tracking ref', () => {
+  const { repo, origin } = makeRepo();
+  narrowFetch(repo);
+  const script = checkpointScript({ branch: 'wip/abcd1234', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo });
+  const first = run(script);
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /^CHECKPOINT_OK=1$/m);
+  assert.equal(git(['for-each-ref', 'refs/remotes/origin/wip'], repo).trim(), '', 'the clone really has no tracking ref for wip/');
+  const tipAfterFirst = git(['--git-dir', origin, 'rev-parse', 'wip/abcd1234']).trim();
+
+  const second = run(script);
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /^CHECKPOINT_UNCHANGED=1$/m);
+  assert.doesNotMatch(second.stdout, /CHECKPOINT_OK=1/);
+  assert.equal(git(['--git-dir', origin, 'rev-parse', 'wip/abcd1234']).trim(), tipAfterFirst, 'the remote branch was not rewritten');
+
+  // A real change is still pushed afterwards.
+  fs.writeFileSync(path.join(repo, 'later.txt'), 'later\n');
+  const third = run(script);
+  assert.match(third.stdout, /^CHECKPOINT_OK=1$/m);
+  assert.notEqual(git(['--git-dir', origin, 'rev-parse', 'wip/abcd1234']).trim(), tipAfterFirst);
+  assert.match(git(['--git-dir', origin, 'ls-tree', '-r', '--name-only', 'wip/abcd1234']), /later\.txt/);
+});
+
+test('a wip branch whose tip this clone has never seen is replaced, not skipped', () => {
+  const { dir, repo, origin } = makeRepo();
+  narrowFetch(repo);
+  // Another clone pushed a different snapshot to the same wip branch; this clone has no such object.
+  const other = path.join(dir, 'other');
+  git(['clone', '-q', origin, other]);
+  fs.writeFileSync(path.join(other, 'zzz.txt'), 'elsewhere\n');
+  git(['-c', 'user.name=o', '-c', 'user.email=o@x.test', 'checkout', '-q', '-b', 'wip/abcd1234'], other);
+  git(['add', '-A'], other);
+  git(['-c', 'user.name=o', '-c', 'user.email=o@x.test', 'commit', '-q', '-m', 'elsewhere'], other);
+  git(['push', '-q', 'origin', 'wip/abcd1234'], other);
+
+  const r = run(checkpointScript({ branch: 'wip/abcd1234', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^CHECKPOINT_OK=1$/m);
+  assert.equal(git(['--git-dir', origin, 'show', 'wip/abcd1234:c.txt']), 'see\n');
+});
+
+test('an unreachable remote is no reason to skip: the push fails and says so', () => {
+  const { repo } = makeRepo();
+  narrowFetch(repo);
+  git(['remote', 'set-url', 'origin', '/nonexistent/origin.git'], repo);
+  const r = run(checkpointScript({ branch: 'wip/abcd1234', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout, /^CHECKPOINT_ERROR=git push failed/m);
+  assert.doesNotMatch(r.stdout, /CHECKPOINT_UNCHANGED/);
+});
+
+test('.openhands is left out of every snapshot by default, and CHECKPOINT_IGNORE adds to it', () => {
+  const { repo, origin } = makeRepo();
+  fs.mkdirSync(path.join(repo, '.openhands', 'memory'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.openhands', 'memory', 'MEMORY.md'), 'agent notes\n');
+  fs.mkdirSync(path.join(repo, 'extra'));
+  fs.writeFileSync(path.join(repo, 'extra', 'skip.txt'), 'x\n');
+  const headBefore = git(['rev-parse', 'HEAD'], repo).trim();
+
+  const r = run(checkpointScript({
+    branch: 'wip/abcd1234', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo, ignore: ['extra'],
+  }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^CHECKPOINT_FILES=3$/m);
+  const tree = git(['--git-dir', origin, 'ls-tree', '-r', '--name-only', 'wip/abcd1234']).trim().split('\n').sort();
+  assert.deepEqual(tree, ['a.txt', 'b.txt', 'c.txt']);
+  // The files are still there, untouched, and the checkout did not move.
+  assert.equal(read(path.join(repo, '.openhands', 'memory', 'MEMORY.md')), 'agent notes\n');
+  assert.equal(git(['rev-parse', 'HEAD'], repo).trim(), headBefore);
+
+  // With no ignore list at all the default still applies.
+  const r2 = run(checkpointScript({ branch: 'wip/other1', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo }));
+  assert.equal(r2.status, 0, r2.stderr);
+  const tree2 = git(['--git-dir', origin, 'ls-tree', '-r', '--name-only', 'wip/other1']).trim().split('\n').sort();
+  assert.deepEqual(tree2, ['a.txt', 'b.txt', 'c.txt', 'extra/skip.txt']);
+});
+
+test('a tracked file under .openhands keeps its committed version in the snapshot', () => {
+  const { repo, origin } = makeRepo();
+  fs.mkdirSync(path.join(repo, '.openhands'));
+  fs.writeFileSync(path.join(repo, '.openhands', 'setup.sh'), 'echo v1\n');
+  git(['add', '.openhands/setup.sh'], repo);
+  git(['commit', '-m', 'tracked setup'], repo);
+  fs.writeFileSync(path.join(repo, '.openhands', 'setup.sh'), 'echo v2 edited by the agent\n');
+  const r = run(checkpointScript({ branch: 'wip/abcd1234', reason: 'manual', convId: 'abcd1234ffff', repoPath: repo }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(git(['--git-dir', origin, 'show', 'wip/abcd1234:.openhands/setup.sh']), 'echo v1\n');
+});

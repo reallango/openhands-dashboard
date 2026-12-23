@@ -129,8 +129,12 @@ number in the `MaxIterationsReached` error when OpenHands told us the real one.
 (`GIT_INDEX_FILE` + `git commit-tree`) and pushed to `refs/heads/wip/<conversation id, first 8 characters>`. The
 agent's branch, HEAD, index and working tree are left exactly as they were; only the `wip/` branch on `origin` moves
 (force-pushed, which is safe because the branch is validated as `wip/...` and can never be the agent's own branch).
-Files over `CHECKPOINT_MAX_FILE_MB` (25) and paths in `CHECKPOINT_IGNORE` are left out and the oversized ones are
-named in the reply. A checkpoint with the same tree as the branch already has pushes nothing.
+Files over `CHECKPOINT_MAX_FILE_MB` (25), the `.openhands` folder (OpenHands' own working files, always left out) and
+paths in `CHECKPOINT_IGNORE` (added to that default) are left out, and the oversized ones are named in the reply. A file
+under an ignored path that is already tracked keeps its committed version in the snapshot. A checkpoint whose tree the
+branch already holds pushes nothing: the script asks the remote for the branch tip and compares trees, because a sandbox
+clone usually has no remote-tracking ref for `wip/...` branches (if the tip is a commit this clone has never seen, or the
+remote cannot be reached, it pushes as before).
 
 Automatic checkpoints run only for conversations started through `start_task` (the settings live against the start
 task id until the poller learns the conversation id), and only when `CHECKPOINTS` is on:
