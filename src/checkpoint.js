@@ -61,6 +61,11 @@ export function repoPathFor(conv) {
   return name ? `/workspace/project/${name}` : '/workspace/project';
 }
 
+// Paths no snapshot ever contains: OpenHands' own working files for the conversation (memory notes and the like) are not the
+// agent's work. CHECKPOINT_IGNORE adds to this list. A file under such a path that is already tracked keeps the version
+// that is in the checkout's index.
+export const DEFAULT_CHECKPOINT_IGNORE = ['.openhands'];
+
 // A POSIX shell script that snapshots the work tree into a wip/ branch and pushes it. It reads the repository only:
 // the temp index, commit-tree and the push are the only writes, and the push target is the validated wip/ branch.
 export function checkpointScript({ branch, reason, convId, repoPath, maxFileMb, ignore } = {}) {
@@ -70,7 +75,9 @@ export function checkpointScript({ branch, reason, convId, repoPath, maxFileMb, 
   const path = String(repoPath ?? '');
   if (!path || /[\n\r\0]/.test(path)) throw badRequest('repository path is not valid');
   const maxK = Math.max(1, Math.round((Number(maxFileMb) > 0 ? Number(maxFileMb) : config.checkpointMaxFileMb) * 1024));
-  const extra = (Array.isArray(ignore) ? ignore : []).map(String)
+  const extra = [...DEFAULT_CHECKPOINT_IGNORE, ...(Array.isArray(ignore) ? ignore : [])].map(String)
+    .map(p => p.replace(/\/+$/, ''))
+    .filter((p, i, all) => all.indexOf(p) === i)
     .filter(p => p && !/^\//.test(p) && !/\.\./.test(p) && !/[\n\r\0]/.test(p))
     .slice(0, 50).map(p => shq(p));
   return `set -u
@@ -125,6 +132,21 @@ for ref in "refs/remotes/origin/$BRANCH" "refs/heads/$BRANCH"; do
   [ -n "$t" ] && have_ref=1
   if [ -n "$t" ] && [ "$t" = "$tree" ]; then same=1; fi
 done
+# The sandbox clone often fetches only the branch it started on, so a push to wip/... leaves no remote-tracking ref and the
+# local refs above cannot tell that the branch already holds this tree. Ask the remote for the tip, and compare trees when
+# that commit is in this clone (it is, after our own earlier push). A tip this clone has never seen is replaced by the push.
+if [ -z "$same" ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    remote_tip=$(timeout 20 git ls-remote --heads origin "refs/heads/$BRANCH" 2>/dev/null | cut -f1 | head -n 1)
+  else
+    remote_tip=$(git ls-remote --heads origin "refs/heads/$BRANCH" 2>/dev/null | cut -f1 | head -n 1)
+  fi
+  if [ -n "$remote_tip" ]; then
+    have_ref=1
+    rt=$(git rev-parse -q --verify "$remote_tip^{tree}" 2>/dev/null || true)
+    if [ -n "$rt" ] && [ "$rt" = "$tree" ]; then same=1; fi
+  fi
+fi
 # No wip branch yet and the work tree matches HEAD: nothing to push.
 if [ -z "$have_ref" ] && [ -n "$head_sha" ]; then
   ht=$(git rev-parse -q --verify "$head_sha^{tree}" 2>/dev/null || true)
